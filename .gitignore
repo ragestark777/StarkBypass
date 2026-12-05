@@ -1,0 +1,48 @@
+# Signing keys & secrets (NEVER commit)
+*.jks
+*.keystore
+*.p12
+*.pem
+key.properties
+keystore.properties
+local.properties
+.env
+.env.*
+
+# Logs & diagnostics
+*.log
+*.txt
+
+# Rust / Cargo build outputs
+target/
+src-tauri/target/
+**/*.rs.bk
+
+# Node / Frontend
+node_modules/
+dist/
+
+# Android / Gradle build outputs & generated artifacts
+src-tauri/gen/android/build/
+src-tauri/gen/android/app/build/
+src-tauri/gen/android/.gradle/
+src-tauri/gen/android/.kotlin/
+src-tauri/gen/android/.tauri/
+src-tauri/gen/android/tauri.settings.gradle
+src-tauri/gen/android/app/tauri.build.gradle.kts
+src-tauri/gen/android/app/proguard-tauri.pro
+src-tauri/gen/android/app/tauri.properties
+src-tauri/gen/android/app/src/main/jniLibs/**/*.so
+src-tauri/gen/android/app/src/main/**/generated/
+src-tauri/gen/android/app/src/main/assets/tauri.conf.json
+*.apk
+*.aab
+
+# OS / IDE / temp files
+.DS_Store
+Thumbs.db
+*.tmp
+*.swp
+.idea/
+.vscode/
+*.iml

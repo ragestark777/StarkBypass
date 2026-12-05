@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html lang="ru" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <title>StarkBypass</title>
+  <link rel="stylesheet" href="styles/tokens.css" />
+  <link rel="stylesheet" href="styles/app.css" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <header class="top-header" id="top-header">
+      <div class="brand-wrap">
+        <h1 class="app-title" id="page-title">StarkBypass</h1>
+        <span class="app-version" id="app-version">v0.1.0</span>
+      </div>
+      <div class="network-pill" id="network-pill">
+        <span class="svg-icon" id="network-icon"></span>
+        <span class="network-name" id="network-label">Определение сети</span>
+      </div>
+    </header>
+
+    <div class="pages">
+      <main class="tab-page active" id="page-home"></main>
+      <section class="tab-page" id="page-apps"></section>
+      <section class="tab-page" id="page-settings"></section>
+    </div>
+
+    <nav class="floating-dock" id="tabbar" aria-label="Навигация">
+      <button class="dock-btn active" type="button" data-tab="home" data-action="switch-tab" id="nav-home">
+        <span class="dock-icon" id="nav-icon-home"></span>
+        <span class="dock-label">Главная</span>
+      </button>
+      <button class="dock-btn" type="button" data-tab="apps" data-action="switch-tab" id="nav-apps">
+        <span class="dock-icon" id="nav-icon-apps"></span>
+        <span class="dock-label">Приложения</span>
+      </button>
+      <button class="dock-btn" type="button" data-tab="settings" data-action="switch-tab" id="nav-settings">
+        <span class="dock-icon" id="nav-icon-settings"></span>
+        <span class="dock-label">Настройки</span>
+      </button>
+    </nav>
+
+    <div class="toast-banner" id="toast-banner" role="status" aria-live="polite"></div>
+  </div>
+
+  <script type="module" src="js/main.js"></script>
+</body>
+</html>
