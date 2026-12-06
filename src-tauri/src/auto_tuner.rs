@@ -77,6 +77,48 @@ const TUNE_TARGETS: &[TargetSpec] = &[
     },
 ];
 
+const YOUTUBE_DIRECT_TARGETS: &[TargetSpec] = &[
+    TargetSpec {
+        label: "YouTube Direct Video",
+        host: "redirector.googlevideo.com",
+        fallback_host: None,
+    },
+    TargetSpec {
+        label: "YouTube Direct Preview",
+        host: "i.ytimg.com",
+        fallback_host: None,
+    },
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum YoutubeRouteDecision {
+    Warp,
+    LocalDpi,
+}
+
+impl YoutubeRouteDecision {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Warp => "warp",
+            Self::LocalDpi => "local_dpi",
+        }
+    }
+}
+
+/// Pure decision function for YouTube routing in `auto` mode based on direct local DPI
+/// reachability of `redirector.googlevideo.com` + `i.ytimg.com` and current WARP health.
+pub fn decide_youtube_route_for_network(
+    yt_video_direct_ok: bool,
+    yt_preview_direct_ok: bool,
+    warp_healthy: bool,
+) -> YoutubeRouteDecision {
+    if !warp_healthy && yt_video_direct_ok && yt_preview_direct_ok {
+        YoutubeRouteDecision::LocalDpi
+    } else {
+        YoutubeRouteDecision::Warp
+    }
+}
+
 const QUICK_SERVICES: &[TargetSpec] = &[
     TargetSpec {
         label: "YouTube",
@@ -113,7 +155,7 @@ fn get_tls_config() -> Arc<ClientConfig> {
 }
 
 pub async fn check_quick_services(state: Arc<AppState>) -> Vec<ServiceCheckResult> {
-    let strategy = state.active_strategy.read().unwrap().clone();
+    let strategy = state.active_strategy.read().unwrap_or_else(|e| e.into_inner()).clone();
     let doh = state.doh_resolver.clone();
 
     let quick_refs: Vec<&'static TargetSpec> = QUICK_SERVICES.iter().collect();
@@ -165,15 +207,16 @@ pub async fn run_auto_tune(state: Arc<AppState>) -> Result<AutoTuneReport, Strin
     let doh = state.doh_resolver.clone();
     let warp_active = state.warp.is_enabled();
     let discord_via_warp = state.warp.is_discord_enabled();
-    let active_targets = filter_tune_targets(warp_active, discord_via_warp);
-    let skipped = TUNE_TARGETS.len().saturating_sub(active_targets.len());
+    let base_targets = filter_tune_targets(warp_active, discord_via_warp);
+    let skipped = TUNE_TARGETS.len().saturating_sub(base_targets.len());
+    let active_targets = collect_tune_targets_with_yt_direct(warp_active, discord_via_warp);
     let resolved = resolve_targets(&doh, &active_targets).await;
 
     diagnostics::record(
         "INFO",
         "autotune",
         format!(
-            "Starting parallel TLS+HTTP auto-tune across {} strategies and {} local targets (skipped {} WARP-routed)",
+            "Starting parallel TLS+HTTP auto-tune across {} strategies and {} targets (skipped {} WARP-routed, +direct YouTube probes)",
             strategies.len(),
             active_targets.len(),
             skipped
@@ -234,11 +277,26 @@ pub async fn run_auto_tune(state: Arc<AppState>) -> Result<AutoTuneReport, Strin
     let (best_strat, passed, avg_ms, mut services) =
         best.ok_or_else(|| "Не удалось выполнить пробы".to_string())?;
 
-    *state.active_strategy.write().unwrap() = best_strat.clone();
+    *state.active_strategy.write().unwrap_or_else(|e| e.into_inner()) = best_strat.clone();
     let _ = state.db.set_setting("last_strategy_id", &best_strat.id);
 
-    let net = state.network.read().unwrap().clone();
-    let _ = state.db.bind_network_strategy(&net, &best_strat.id);
+    let net = state.network.read().unwrap_or_else(|e| e.into_inner()).clone();
+    let yt_video_direct_ok = services
+        .iter()
+        .any(|s| s.host == "redirector.googlevideo.com" && s.ok);
+    let yt_preview_direct_ok = services.iter().any(|s| s.host == "i.ytimg.com" && s.ok);
+    let yt_route = decide_youtube_route_for_network(
+        yt_video_direct_ok,
+        yt_preview_direct_ok,
+        state.warp.is_ready(),
+    );
+    let _ = state
+        .db
+        .set_network_youtube_route(&net, &best_strat.id, yt_route.as_str());
+    *state
+        .youtube_route_pref
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = yt_route.as_str().to_string();
 
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -264,11 +322,14 @@ pub async fn run_auto_tune(state: Arc<AppState>) -> Result<AutoTuneReport, Strin
         "INFO",
         "autotune",
         format!(
-            "Selected '{}' ({}/{} ok, avg {} ms) for network {}",
+            "Selected '{}' ({}/{} ok, avg {} ms, yt_route={}, yt_direct=video:{}/preview:{}) for network {}",
             best_strat.name,
             passed,
             active_targets.len(),
             if avg_ms == u64::MAX { 0 } else { avg_ms },
+            yt_route.as_str(),
+            yt_video_direct_ok,
+            yt_preview_direct_ok,
             net.display_name
         ),
     );
@@ -300,6 +361,19 @@ fn filter_tune_targets(warp_active: bool, discord_via_warp: bool) -> Vec<&'stati
     } else {
         filtered
     }
+}
+
+fn collect_tune_targets_with_yt_direct(
+    warp_active: bool,
+    discord_via_warp: bool,
+) -> Vec<&'static TargetSpec> {
+    let mut targets = filter_tune_targets(warp_active, discord_via_warp);
+    for yt_spec in YOUTUBE_DIRECT_TARGETS {
+        if !targets.iter().any(|t| t.host == yt_spec.host) {
+            targets.push(yt_spec);
+        }
+    }
+    targets
 }
 
 async fn resolve_targets(
@@ -613,5 +687,107 @@ mod tests {
         let yt_and_dc = filter_tune_targets(true, true);
         assert_eq!(yt_and_dc.len(), 1);
         assert_eq!(yt_and_dc[0].host, "web.telegram.org");
+    }
+
+    #[test]
+    fn test_collect_tune_targets_always_probes_direct_youtube() {
+        let with_warp = collect_tune_targets_with_yt_direct(true, false);
+        assert!(with_warp.iter().any(|t| t.host == "redirector.googlevideo.com"));
+        assert!(with_warp.iter().any(|t| t.host == "i.ytimg.com"));
+        assert!(with_warp.iter().any(|t| t.host == "discord.com"));
+        assert!(with_warp.iter().any(|t| t.host == "web.telegram.org"));
+    }
+
+    #[test]
+    fn test_decide_youtube_route_for_network() {
+        // WARP healthy -> stay on WARP
+        assert_eq!(
+            decide_youtube_route_for_network(true, true, true),
+            YoutubeRouteDecision::Warp
+        );
+        // WARP unhealthy + both direct YouTube probes passed -> LocalDpi
+        assert_eq!(
+            decide_youtube_route_for_network(true, true, false),
+            YoutubeRouteDecision::LocalDpi
+        );
+        // WARP unhealthy + direct probes failed/incomplete -> keep WARP
+        assert_eq!(
+            decide_youtube_route_for_network(true, false, false),
+            YoutubeRouteDecision::Warp
+        );
+        assert_eq!(
+            decide_youtube_route_for_network(false, false, false),
+            YoutubeRouteDecision::Warp
+        );
+    }
+
+    #[test]
+    fn test_db_youtube_route_persistence_and_legacy_migration() {
+        let tmp_dir = std::env::temp_dir().join("starkbypass_yt_route_migration_test");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let db_path = tmp_dir.join("legacy.db");
+
+        // Simulate legacy DB schema WITHOUT youtube_route column
+        {
+            let conn = rusqlite::Connection::open(&db_path).expect("open legacy sqlite");
+            conn.execute_batch(
+                r#"
+                CREATE TABLE strategies (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    is_preset INTEGER NOT NULL DEFAULT 0,
+                    split_mode TEXT NOT NULL,
+                    fragment_size INTEGER NOT NULL,
+                    disorder INTEGER NOT NULL,
+                    fake_ttl INTEGER NOT NULL,
+                    fake_repeats INTEGER NOT NULL,
+                    quic_drop INTEGER NOT NULL,
+                    http_host_mod INTEGER NOT NULL,
+                    created_at INTEGER NOT NULL
+                );
+                CREATE TABLE network_profiles (
+                    network_key TEXT PRIMARY KEY,
+                    display_name TEXT NOT NULL,
+                    network_type TEXT NOT NULL,
+                    strategy_id TEXT NOT NULL,
+                    last_tuned_at INTEGER NOT NULL
+                );
+                INSERT INTO network_profiles (network_key, display_name, network_type, strategy_id, last_tuned_at)
+                VALUES ('wifi_old', 'Old WiFi', 'wifi', 'balanced', 100);
+                "#,
+            )
+            .expect("seed legacy schema");
+        }
+
+        // Open with Database::open -> backward-compatible ALTER TABLE migration must succeed
+        let db = crate::db::Database::open(&db_path).expect("migrate legacy db");
+        assert_eq!(
+            db.get_network_youtube_route("wifi_old")
+                .expect("read migrated row")
+                .as_deref(),
+            Some("warp")
+        );
+
+        let rt_wifi = crate::state::NetworkContext {
+            network_key: "wifi_rtk".to_string(),
+            display_name: "RTK WiFi".to_string(),
+            network_type: "wifi".to_string(),
+        };
+        db.set_network_youtube_route(&rt_wifi, "balanced", "local_dpi")
+            .expect("save local_dpi");
+        assert_eq!(
+            db.get_network_youtube_route("wifi_rtk")
+                .expect("read local_dpi")
+                .as_deref(),
+            Some("local_dpi")
+        );
+        // Unrelated network remains unaffected
+        assert_eq!(
+            db.get_network_youtube_route("cell_mts").expect("read unknown"),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

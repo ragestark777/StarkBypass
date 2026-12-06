@@ -185,12 +185,12 @@ pub fn get_status(app: AppHandle, state: State<'_, Arc<AppState>>) -> StatusSnap
                 .0
                 .run_mobile_plugin::<NetworkContext>("getCurrentNetwork", ())
             {
-                let mut guard = state.network.write().unwrap();
+                let mut guard = state.network.write().unwrap_or_else(|e| e.into_inner());
                 if guard.network_key != net.network_key {
                     *guard = net.clone();
                     drop(guard);
                     if let Ok(Some(saved)) = state.db.get_network_strategy(&net.network_key) {
-                        *state.active_strategy.write().unwrap() = saved;
+                        *state.active_strategy.write().unwrap_or_else(|e| e.into_inner()) = saved;
                     }
                 }
             }
@@ -209,7 +209,7 @@ pub async fn start_vpn(
     #[cfg(target_os = "android")]
     {
         let plugin = app.state::<AndroidVpnPlugin>();
-        let mode = state.split_tunnel_mode.read().unwrap().clone();
+        let mode = state.split_tunnel_mode.read().unwrap_or_else(|e| e.into_inner()).clone();
         let rule_type = active_rule_type(&mode);
         let packages: Vec<String> = if rule_type == "allow" {
             ensure_default_allow_apps_synced(&app, state.inner()).await?
@@ -236,7 +236,7 @@ pub async fn start_vpn(
             .0
             .run_mobile_plugin::<NetworkContext>("getCurrentNetwork", ())
         {
-            *state.network.write().unwrap() = net;
+            *state.network.write().unwrap_or_else(|e| e.into_inner()) = net;
         }
 
         let res: ActionResult = plugin
@@ -298,7 +298,7 @@ pub async fn stop_vpn(
 
 async fn restart_vpn_if_active(app: &AppHandle, state: &Arc<AppState>) {
     let is_active = matches!(
-        *state.vpn_state.read().unwrap(),
+        *state.vpn_state.read().unwrap_or_else(|e| e.into_inner()),
         VpnLifecycle::Connected | VpnLifecycle::Connecting
     );
     if !is_active {
@@ -307,7 +307,7 @@ async fn restart_vpn_if_active(app: &AppHandle, state: &Arc<AppState>) {
     #[cfg(target_os = "android")]
     {
         let plugin = app.state::<AndroidVpnPlugin>();
-        let mode = state.split_tunnel_mode.read().unwrap().clone();
+        let mode = state.split_tunnel_mode.read().unwrap_or_else(|e| e.into_inner()).clone();
         let rule_type = active_rule_type(&mode);
         let packages: Vec<String> = if rule_type == "allow" {
             ensure_default_allow_apps_synced(app, state)
@@ -350,7 +350,7 @@ pub async fn get_installed_apps(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
 ) -> Result<Vec<InstalledAppItem>, String> {
-    let mode = state.split_tunnel_mode.read().unwrap().clone();
+    let mode = state.split_tunnel_mode.read().unwrap_or_else(|e| e.into_inner()).clone();
     let rule_type = active_rule_type(&mode);
     let selected_set: HashSet<String> = if rule_type == "allow" {
         ensure_default_allow_apps_synced(&app, state.inner())
@@ -411,7 +411,7 @@ pub async fn set_split_tunnel_mode(
     } else {
         "allow_selected".to_string()
     };
-    *state.split_tunnel_mode.write().unwrap() = normalized.clone();
+    *state.split_tunnel_mode.write().unwrap_or_else(|e| e.into_inner()) = normalized.clone();
     state
         .db
         .set_setting("split_tunnel_mode", &normalized)
@@ -429,7 +429,7 @@ pub async fn toggle_app_rule(
     app_label: String,
     enabled: bool,
 ) -> Result<(), String> {
-    let mode = state.split_tunnel_mode.read().unwrap().clone();
+    let mode = state.split_tunnel_mode.read().unwrap_or_else(|e| e.into_inner()).clone();
     let rule_type = active_rule_type(&mode);
     let _ = state.db.set_setting("apps_user_customized", "1");
     state
@@ -446,7 +446,7 @@ pub async fn apply_app_preset(
     state: State<'_, Arc<AppState>>,
     preset: String,
 ) -> Result<(), String> {
-    let mode = state.split_tunnel_mode.read().unwrap().clone();
+    let mode = state.split_tunnel_mode.read().unwrap_or_else(|e| e.into_inner()).clone();
     let rule_type = active_rule_type(&mode);
 
     if preset == "clear" {
@@ -485,7 +485,7 @@ pub async fn apply_app_preset(
                 .map_err(|e| e.to_string())?;
             let _ = state.db.set_setting("allow_apps_installed_synced", "1");
         }
-        *state.split_tunnel_mode.write().unwrap() = "allow_selected".to_string();
+        *state.split_tunnel_mode.write().unwrap_or_else(|e| e.into_inner()) = "allow_selected".to_string();
         state
             .db
             .set_setting("split_tunnel_mode", "allow_selected")
@@ -514,12 +514,12 @@ pub fn select_strategy(
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "Стратегия не найдена".to_string())?;
 
-    *state.active_strategy.write().unwrap() = strat.clone();
+    *state.active_strategy.write().unwrap_or_else(|e| e.into_inner()) = strat.clone();
     state
         .db
         .set_setting("last_strategy_id", &strat.id)
         .map_err(|e| e.to_string())?;
-    let net = state.network.read().unwrap().clone();
+    let net = state.network.read().unwrap_or_else(|e| e.into_inner()).clone();
     state
         .db
         .bind_network_strategy(&net, &strat.id)
@@ -554,12 +554,12 @@ pub fn save_custom_strategy(
         .db
         .save_strategy(&strategy)
         .map_err(|e| e.to_string())?;
-    *state.active_strategy.write().unwrap() = strategy.clone();
+    *state.active_strategy.write().unwrap_or_else(|e| e.into_inner()) = strategy.clone();
     state
         .db
         .set_setting("last_strategy_id", &strategy.id)
         .map_err(|e| e.to_string())?;
-    let net = state.network.read().unwrap().clone();
+    let net = state.network.read().unwrap_or_else(|e| e.into_inner()).clone();
     state
         .db
         .bind_network_strategy(&net, &strategy.id)
@@ -583,7 +583,7 @@ pub async fn set_doh_url(
     if !trimmed.starts_with("https://") {
         return Err("DoH адрес должен начинаться с https://".to_string());
     }
-    *state.doh_url.write().unwrap() = trimmed.clone();
+    *state.doh_url.write().unwrap_or_else(|e| e.into_inner()) = trimmed.clone();
     state.doh_resolver.set_url(trimmed.clone()).await;
     state
         .db
@@ -616,7 +616,7 @@ pub struct HybridTestResult {
 
 #[tauri::command]
 pub fn get_hybrid_config(state: State<'_, Arc<AppState>>) -> HybridConfig {
-    state.hybrid_config.read().unwrap().clone()
+    state.hybrid_config.read().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 #[tauri::command]
@@ -663,7 +663,7 @@ pub fn save_hybrid_config(
     state
         .doh_resolver
         .set_suppress_googlevideo_nxdomain(config.disables_googlevideo_nxdomain());
-    *state.hybrid_config.write().unwrap() = config.clone();
+    *state.hybrid_config.write().unwrap_or_else(|e| e.into_inner()) = config.clone();
 
     diagnostics::record(
         "INFO",
@@ -793,6 +793,14 @@ pub async fn save_tg_proxy_config(
     }
     let cur = state.tg_proxy.config();
     let custom_clean = custom_cf_domain.trim().to_string();
+    if !custom_clean.is_empty()
+        && (custom_clean.len() > 253
+            || !custom_clean
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-'))
+    {
+        return Err("Некорректный CF-домен (допустимы только латинские буквы, цифры, '.' и '-')".to_string());
+    }
     let next = TgProxyConfig {
         port,
         secret: cur.secret,
@@ -870,9 +878,9 @@ pub fn set_warp_enabled(
 ) -> Result<StatusSnapshot, String> {
     state.warp.set_enabled(enabled);
 
-    let vpn_connected = *state.vpn_state.read().unwrap() == VpnLifecycle::Connected;
+    let vpn_connected = *state.vpn_state.read().unwrap_or_else(|e| e.into_inner()) == VpnLifecycle::Connected;
     if enabled && vpn_connected {
-        let net_key = state.network.read().unwrap().network_key.clone();
+        let net_key = state.network.read().unwrap_or_else(|e| e.into_inner()).network_key.clone();
         state.warp.start_async(net_key);
     }
     diagnostics::record("INFO", "warp", format!("YouTube WARP channel set to enabled={enabled}"));
@@ -912,7 +920,7 @@ pub fn set_quic_drop(
     enabled: bool,
 ) -> Result<StatusSnapshot, String> {
     let strat_id = {
-        let mut strat = state.active_strategy.write().unwrap();
+        let mut strat = state.active_strategy.write().unwrap_or_else(|e| e.into_inner());
         strat.quic_drop = enabled;
         strat.id.clone()
     };
@@ -932,7 +940,7 @@ pub fn get_logs() -> Vec<diagnostics::LogEntry> {
 
 fn build_diagnostics_text(state: &AppState) -> String {
     let snap = state.snapshot();
-    let strat = state.active_strategy.read().unwrap().clone();
+    let strat = state.active_strategy.read().unwrap_or_else(|e| e.into_inner()).clone();
 
     let active_profile_upper = if snap.warp.active_profile == "cell" {
         "CELL"
@@ -991,11 +999,17 @@ fn build_diagnostics_text(state: &AppState) -> String {
     if let Some(err) = snap.warp.last_error.as_deref().filter(|s| !s.is_empty()) {
         lines.push(format!("WARP Last Error: {err}"));
     }
+    let yt_route_pref = state
+        .youtube_route_pref
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
     lines.extend([
         format!(
             "WARP Counters: RX={} bytes, TX={} bytes, dedup={} bytes",
             snap.warp.rx_bytes, snap.warp.tx_bytes, snap.warp.dedup_tx_bytes
         ),
+        state.warp.telemetry_summary().format_line(&yt_route_pref),
         format!(
             "TUN Counters: RX={} bytes ({} B/s), TX={} bytes ({} B/s)",
             snap.rx_total, snap.rx_bytes_per_sec, snap.tx_total, snap.tx_bytes_per_sec

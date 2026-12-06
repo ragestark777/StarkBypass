@@ -1,6 +1,6 @@
 [package]
 name = "stark-bypass"
-version = "0.1.0"
+version = "0.1.1"
 description = "Local Android DPI circumvention app with automatic strategy tuning"
 authors = ["STARK"]
 edition = "2021"

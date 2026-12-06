@@ -4,9 +4,8 @@ use http::{HeaderName, HeaderValue, Method, Request, Uri};
 use rand::RngCore;
 use ring::rand::SystemRandom;
 use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
-use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
-use rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
+use rustls::ClientConfig;
 use serde::Deserialize;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 #[cfg(unix)]
@@ -108,54 +107,10 @@ impl Drop for MasqueH2Tunnel {
 trait AsyncReadWrite: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncReadWrite for T {}
 
-#[derive(Debug)]
-struct MasqueNoVerify;
-
-impl ServerCertVerifier for MasqueNoVerify {
-    fn verify_server_cert(
-        &self,
-        _end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
-        _server_name: &ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: UnixTime,
-    ) -> Result<ServerCertVerified, rustls::Error> {
-        Ok(ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        vec![
-            SignatureScheme::ECDSA_NISTP256_SHA256,
-            SignatureScheme::ECDSA_NISTP384_SHA384,
-            SignatureScheme::ECDSA_NISTP521_SHA512,
-            SignatureScheme::RSA_PSS_SHA256,
-            SignatureScheme::RSA_PSS_SHA384,
-            SignatureScheme::RSA_PSS_SHA512,
-            SignatureScheme::RSA_PKCS1_SHA256,
-            SignatureScheme::RSA_PKCS1_SHA384,
-            SignatureScheme::RSA_PKCS1_SHA512,
-            SignatureScheme::ED25519,
-        ]
-    }
-}
+/// Optional Cloudflare MASQUE SPKI SHA-256 pins (lowercase 64-char hex).
+/// Left empty by default (chain verification + TOFU in soft mode); obtain manually via
+/// `openssl s_client` or from the `spki_sha256=` field logged in diagnostics.
+pub const MASQUE_PINNED_SPKI_SHA256: &[&str] = &[];
 
 #[derive(Deserialize)]
 struct CfRegResp {
@@ -585,9 +540,13 @@ pub fn build_masque_tls_config(pkcs8_der: &[u8]) -> Result<ClientConfig, String>
     let _ = rustls::crypto::ring::default_provider().install_default();
     let cert_der = build_self_signed_p256_cert(pkcs8_der)?;
     let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(pkcs8_der.to_vec()));
+    let verifier = crate::tls_verify::SoftChainCertVerifier::new(
+        "warp_h2",
+        MASQUE_PINNED_SPKI_SHA256,
+    );
     let mut cfg = ClientConfig::builder()
         .dangerous()
-        .with_custom_certificate_verifier(Arc::new(MasqueNoVerify))
+        .with_custom_certificate_verifier(Arc::new(verifier))
         .with_client_auth_cert(vec![CertificateDer::from(cert_der)], key_der)
         .map_err(|e| format!("MASQUE mTLS config: {e}"))?;
     cfg.alpn_protocols = vec![b"h2".to_vec()];
@@ -824,8 +783,21 @@ pub async fn connect_masque_h2(
         }
         match tokio::time::timeout(rem, rx_pkt_rx.recv()).await {
             Ok(Some(pkt)) => {
-                if pkt.len() >= 20 && (pkt[0] >> 4) == 4 {
-                    break;
+                if pkt.len() >= 20 && (pkt[0] >> 4) == 4 && pkt[9] == 17 {
+                    let ihl = ((pkt[0] & 0x0F) as usize) * 4;
+                    if ihl >= 20 && pkt.len() >= ihl + 8 + 12 {
+                        let src_ip = Ipv4Addr::new(pkt[12], pkt[13], pkt[14], pkt[15]);
+                        let src_port = u16::from_be_bytes([pkt[ihl], pkt[ihl + 1]]);
+                        let dns = &pkt[ihl + 8..];
+                        if src_ip == Ipv4Addr::new(1, 1, 1, 1)
+                            && src_port == 53
+                            && dns[0] == dns_query[0]
+                            && dns[1] == dns_query[1]
+                            && (dns[2] & 0x80) != 0
+                        {
+                            break;
+                        }
+                    }
                 }
             }
             Ok(None) => {

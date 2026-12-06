@@ -201,6 +201,7 @@ class StarkVpnService : VpnService() {
         }
 
         val pfd = builder.establish() ?: run {
+            stopVpnTunnel(keepForeground = false)
             stopSelf()
             return
         }
@@ -210,14 +211,14 @@ class StarkVpnService : VpnService() {
         isRunning = true
         notifyQuickSettingsTile()
 
-        notifyNetworkIfChanged(force = true)
-
         val ok = StarkNativeBridge.nativeStartTun(this, rawFd, filesDir.absolutePath)
         if (!ok) {
-            isRunning = false
-            notifyQuickSettingsTile()
+            stopVpnTunnel(keepForeground = false)
             stopSelf()
+            return
         }
+
+        notifyNetworkIfChanged(force = true)
     }
 
     private fun stopVpnTunnel(keepForeground: Boolean = false) {

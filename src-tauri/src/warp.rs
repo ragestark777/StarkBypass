@@ -57,6 +57,54 @@ const WARP_PORTS: &[u16] = &[
     8742, 8854, 8886,
 ];
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WarpTelemetrySummary {
+    pub dead_tx_without_rx: u64,
+    pub dead_zero_rx_resets: u64,
+    pub ttfb_sum_ms: u64,
+    pub ttfb_samples: u64,
+    pub local_dpi_fallbacks: u64,
+    pub yt_fallback_gate_active: bool,
+    pub active_combos: Vec<String>,
+}
+
+impl WarpTelemetrySummary {
+    pub fn avg_ttfb_ms(&self) -> Option<u64> {
+        self.ttfb_sum_ms.checked_div(self.ttfb_samples)
+    }
+
+    pub fn format_line(&self, yt_route_pref: &str) -> String {
+        let dead_total = self
+            .dead_tx_without_rx
+            .saturating_add(self.dead_zero_rx_resets);
+        let avg_ttfb = match self.avg_ttfb_ms() {
+            Some(ms) => format!("{ms}ms"),
+            None => "none".to_string(),
+        };
+        let gate_state = if self.yt_fallback_gate_active {
+            "active"
+        } else {
+            "inactive"
+        };
+        let route = if yt_route_pref == "local_dpi" {
+            "local_dpi"
+        } else {
+            "warp"
+        };
+        let combos = if self.active_combos.is_empty() {
+            "none".to_string()
+        } else {
+            self.active_combos.join(", ")
+        };
+        format!(
+            "WARP Telemetry: dead_workers={dead_total} (tx_without_rx={}, zero_rx_resets={}), avg_ttfb={avg_ttfb}, local_dpi_fallbacks={}, yt_route={route} (gate={gate_state}), active_combos=[{combos}]",
+            self.dead_tx_without_rx,
+            self.dead_zero_rx_resets,
+            self.local_dpi_fallbacks
+        )
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WarpStatus {
@@ -91,6 +139,7 @@ pub enum WarpStreamMsg {
 
 #[cfg_attr(not(unix), allow(dead_code))]
 pub struct WarpTcpStream {
+    pub worker_id: String,
     pub to_warp_tx: mpsc::Sender<Vec<u8>>,
     pub from_warp_rx: mpsc::Receiver<WarpStreamMsg>,
     pub wake: Arc<Notify>,
@@ -177,8 +226,8 @@ impl WorkerSlot {
     }
 
     fn set_active(&self, ep_label: String, conn_tx: mpsc::Sender<ConnectReq>) {
-        *self.connect_tx.write().unwrap() = Some(conn_tx);
-        *self.endpoint_label.write().unwrap() = Some(ep_label);
+        *self.connect_tx.write().unwrap_or_else(|e| e.into_inner()) = Some(conn_tx);
+        *self.endpoint_label.write().unwrap_or_else(|e| e.into_inner()) = Some(ep_label);
         self.recent_failures.store(0, Ordering::Relaxed);
         self.active_streams.store(0, Ordering::Relaxed);
         self.active_media_streams.store(0, Ordering::Relaxed);
@@ -187,8 +236,8 @@ impl WorkerSlot {
 
     fn set_inactive(&self) {
         self.healthy.store(false, Ordering::SeqCst);
-        *self.connect_tx.write().unwrap() = None;
-        *self.endpoint_label.write().unwrap() = None;
+        *self.connect_tx.write().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.endpoint_label.write().unwrap_or_else(|e| e.into_inner()) = None;
     }
 }
 
@@ -204,6 +253,7 @@ pub struct WarpManager {
     active_endpoints: Mutex<HashSet<SocketAddr>>,
     active_masque_ips: Arc<Mutex<HashMap<u64, Ipv4Addr>>>,
     bad_masque_snis: Mutex<HashMap<(String, String), Instant>>,
+    combo_memory: Mutex<MasqueComboMemory>,
     masque_res_seq: AtomicU64,
     prefer_masque_h2: AtomicBool,
     udp_low_byte_stalls: AtomicU32,
@@ -214,6 +264,12 @@ pub struct WarpManager {
     current_network_key: RwLock<Option<String>>,
     profile_override: RwLock<String>,
     rt_handle: Mutex<Option<tokio::runtime::Handle>>,
+    dead_tx_without_rx: AtomicU64,
+    dead_zero_rx_resets: AtomicU64,
+    ttfb_sum_ms: AtomicU64,
+    ttfb_samples: AtomicU64,
+    local_dpi_fallbacks: AtomicU64,
+    yt_fallback_gate_active: AtomicBool,
 }
 
 impl WarpManager {
@@ -246,6 +302,7 @@ impl WarpManager {
             active_endpoints: Mutex::new(HashSet::new()),
             active_masque_ips: Arc::new(Mutex::new(HashMap::new())),
             bad_masque_snis: Mutex::new(HashMap::new()),
+            combo_memory: Mutex::new(MasqueComboMemory::new()),
             masque_res_seq: AtomicU64::new(1),
             prefer_masque_h2: AtomicBool::new(false),
             udp_low_byte_stalls: AtomicU32::new(0),
@@ -256,11 +313,52 @@ impl WarpManager {
             current_network_key: RwLock::new(None),
             profile_override: RwLock::new(saved_profile),
             rt_handle: Mutex::new(None),
+            dead_tx_without_rx: AtomicU64::new(0),
+            dead_zero_rx_resets: AtomicU64::new(0),
+            ttfb_sum_ms: AtomicU64::new(0),
+            ttfb_samples: AtomicU64::new(0),
+            local_dpi_fallbacks: AtomicU64::new(0),
+            yt_fallback_gate_active: AtomicBool::new(false),
+        }
+    }
+
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub fn record_local_dpi_fallback(&self) {
+        self.local_dpi_fallbacks.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub fn set_yt_fallback_gate_active(&self, active: bool) {
+        self.yt_fallback_gate_active.store(active, Ordering::Relaxed);
+    }
+
+    pub fn telemetry_summary(&self) -> WarpTelemetrySummary {
+        let active_combos: Vec<String> = {
+            let guard = self.workers.read().unwrap_or_else(|e| e.into_inner());
+            guard
+                .iter()
+                .filter(|w| w.kind == WorkerKind::MasqueH2 && w.healthy.load(Ordering::Relaxed))
+                .filter_map(|w| {
+                    w.endpoint_label
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone()
+                })
+                .collect()
+        };
+        WarpTelemetrySummary {
+            dead_tx_without_rx: self.dead_tx_without_rx.load(Ordering::Relaxed),
+            dead_zero_rx_resets: self.dead_zero_rx_resets.load(Ordering::Relaxed),
+            ttfb_sum_ms: self.ttfb_sum_ms.load(Ordering::Relaxed),
+            ttfb_samples: self.ttfb_samples.load(Ordering::Relaxed),
+            local_dpi_fallbacks: self.local_dpi_fallbacks.load(Ordering::Relaxed),
+            yt_fallback_gate_active: self.yt_fallback_gate_active.load(Ordering::Relaxed),
+            active_combos,
         }
     }
 
     pub fn set_runtime_handle(&self, handle: Option<tokio::runtime::Handle>) {
-        *self.rt_handle.lock().unwrap() = handle;
+        *self.rt_handle.lock().unwrap_or_else(|e| e.into_inner()) = handle;
     }
 
     #[cfg_attr(not(unix), allow(dead_code))]
@@ -291,11 +389,11 @@ impl WarpManager {
             .set_setting("warp_enabled", if enabled { "1" } else { "0" });
         if !enabled {
             self.stop();
-            *self.state.write().unwrap() = "disabled".to_string();
-            *self.endpoint.write().unwrap() = None;
-            *self.last_error.write().unwrap() = None;
+            *self.state.write().unwrap_or_else(|e| e.into_inner()) = "disabled".to_string();
+            *self.endpoint.write().unwrap_or_else(|e| e.into_inner()) = None;
+            *self.last_error.write().unwrap_or_else(|e| e.into_inner()) = None;
         } else if !self.running.load(Ordering::Relaxed) {
-            *self.state.write().unwrap() = "disconnected".to_string();
+            *self.state.write().unwrap_or_else(|e| e.into_inner()) = "disconnected".to_string();
         }
     }
 
@@ -304,10 +402,10 @@ impl WarpManager {
         if !self.enabled.load(Ordering::Relaxed) {
             return false;
         }
-        let guard = self.workers.read().unwrap();
+        let guard = self.workers.read().unwrap_or_else(|e| e.into_inner());
         guard
             .iter()
-            .any(|w| w.healthy.load(Ordering::Relaxed) && w.connect_tx.read().unwrap().is_some())
+            .any(|w| w.healthy.load(Ordering::Relaxed) && w.connect_tx.read().unwrap_or_else(|e| e.into_inner()).is_some())
     }
 
     #[cfg_attr(not(unix), allow(dead_code))]
@@ -335,7 +433,7 @@ impl WarpManager {
     }
 
     pub(crate) fn effective_is_cellular(&self, network_key: &str) -> bool {
-        let mode = self.profile_override.read().unwrap();
+        let mode = self.profile_override.read().unwrap_or_else(|e| e.into_inner());
         match mode.as_str() {
             "cell" => true,
             "wifi" => false,
@@ -343,16 +441,25 @@ impl WarpManager {
         }
     }
 
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub fn is_auto_profile(&self) -> bool {
+        self.profile_override
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_str()
+            == "auto"
+    }
+
     pub fn set_profile_override(self: &Arc<Self>, mode: &str) -> Result<(), String> {
         let norm = mode.trim().to_ascii_lowercase();
         if !matches!(norm.as_str(), "auto" | "cell" | "wifi") {
             return Err(format!("Unsupported profile mode: {mode}"));
         }
-        *self.profile_override.write().unwrap() = norm.clone();
+        *self.profile_override.write().unwrap_or_else(|e| e.into_inner()) = norm.clone();
         let _ = self.db.set_setting("warp_profile_override", &norm);
 
         if self.running.load(Ordering::SeqCst) && self.enabled.load(Ordering::Relaxed) {
-            let net_opt = self.current_network_key.read().unwrap().clone();
+            let net_opt = self.current_network_key.read().unwrap_or_else(|e| e.into_inner()).clone();
             if let Some(net_key) = net_opt {
                 self.start_async(net_key);
             }
@@ -366,12 +473,12 @@ impl WarpManager {
     }
 
     pub fn status_for_network(&self, fallback_network_key: &str) -> WarpStatus {
-        let cur_net = self.current_network_key.read().unwrap().clone();
+        let cur_net = self.current_network_key.read().unwrap_or_else(|e| e.into_inner()).clone();
         let eff_net = cur_net
             .as_deref()
             .filter(|s| !s.is_empty())
             .unwrap_or(fallback_network_key);
-        let profile_mode = self.profile_override.read().unwrap().clone();
+        let profile_mode = self.profile_override.read().unwrap_or_else(|e| e.into_inner()).clone();
         let active_profile = if self.effective_is_cellular(eff_net) {
             "cell"
         } else {
@@ -381,7 +488,7 @@ impl WarpManager {
 
         let (h2_active, h2_total, rx_bytes, tx_bytes, dedup_tx_bytes) =
             if self.running.load(Ordering::Relaxed) {
-                let guard = self.workers.read().unwrap();
+                let guard = self.workers.read().unwrap_or_else(|e| e.into_inner());
                 let mut act = 0usize;
                 let mut tot = 0usize;
                 let mut rx = 0u64;
@@ -406,9 +513,9 @@ impl WarpManager {
         WarpStatus {
             enabled: self.enabled.load(Ordering::Relaxed),
             discord_enabled: self.discord_via_warp.load(Ordering::Relaxed),
-            state: self.state.read().unwrap().clone(),
-            endpoint: self.endpoint.read().unwrap().clone(),
-            last_error: self.last_error.read().unwrap().clone(),
+            state: self.state.read().unwrap_or_else(|e| e.into_inner()).clone(),
+            endpoint: self.endpoint.read().unwrap_or_else(|e| e.into_inner()).clone(),
+            last_error: self.last_error.read().unwrap_or_else(|e| e.into_inner()).clone(),
             profile_mode,
             active_profile,
             h2_active,
@@ -424,7 +531,7 @@ impl WarpManager {
             return;
         }
         let handle = {
-            let mut guard = self.rt_handle.lock().unwrap();
+            let mut guard = self.rt_handle.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(ref existing) = *guard {
                 Some(existing.clone())
             } else if let Ok(cur) = tokio::runtime::Handle::try_current() {
@@ -437,20 +544,20 @@ impl WarpManager {
         let Some(handle) = handle else {
             let msg = "WARP start skipped: TUN Tokio runtime is not active".to_string();
             diagnostics::record("WARN", "warp", &msg);
-            *self.last_error.write().unwrap() = Some(msg);
+            *self.last_error.write().unwrap_or_else(|e| e.into_inner()) = Some(msg);
             return;
         };
 
         self.stop();
 
         let (sh_tx, sh_rx) = watch::channel(false);
-        *self.shutdown_tx.lock().unwrap() = Some(sh_tx);
-        *self.current_network_key.write().unwrap() = Some(network_key.clone());
+        *self.shutdown_tx.lock().unwrap_or_else(|e| e.into_inner()) = Some(sh_tx);
+        *self.current_network_key.write().unwrap_or_else(|e| e.into_inner()) = Some(network_key.clone());
         self.running.store(true, Ordering::SeqCst);
         self.prefer_masque_h2.store(false, Ordering::SeqCst);
         self.udp_low_byte_stalls.store(0, Ordering::SeqCst);
-        self.active_endpoints.lock().unwrap().clear();
-        self.active_masque_ips.lock().unwrap().clear();
+        self.active_endpoints.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.active_masque_ips.lock().unwrap_or_else(|e| e.into_inner()).clear();
 
         let h2_count = if self.effective_is_cellular(&network_key) {
             MASQUE_CELL_WORKER_COUNT
@@ -467,10 +574,10 @@ impl WarpManager {
                 WorkerKind::MasqueH2,
             )));
         }
-        *self.workers.write().unwrap() = slots.clone();
+        *self.workers.write().unwrap_or_else(|e| e.into_inner()) = slots.clone();
 
-        *self.state.write().unwrap() = "connecting".to_string();
-        *self.last_error.write().unwrap() = None;
+        *self.state.write().unwrap_or_else(|e| e.into_inner()) = "connecting".to_string();
+        *self.last_error.write().unwrap_or_else(|e| e.into_inner()) = None;
         jni_bridge::emit_status_event();
 
         // Spawn parallel UDP workers (each with its own WireGuard keypair)
@@ -536,27 +643,27 @@ impl WarpManager {
     }
 
     pub fn stop(&self) {
-        if let Some(tx) = self.shutdown_tx.lock().unwrap().take() {
+        if let Some(tx) = self.shutdown_tx.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = tx.send(true);
         }
         {
-            let mut guard = self.workers.write().unwrap();
+            let mut guard = self.workers.write().unwrap_or_else(|e| e.into_inner());
             for w in guard.iter() {
                 w.set_inactive();
             }
             guard.clear();
         }
-        self.active_endpoints.lock().unwrap().clear();
-        self.active_masque_ips.lock().unwrap().clear();
-        self.bad_masque_snis.lock().unwrap().clear();
-        *self.current_network_key.write().unwrap() = None;
+        self.active_endpoints.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.active_masque_ips.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.bad_masque_snis.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        *self.current_network_key.write().unwrap_or_else(|e| e.into_inner()) = None;
         self.running.store(false, Ordering::SeqCst);
         if self.enabled.load(Ordering::Relaxed) {
-            *self.state.write().unwrap() = "disconnected".to_string();
+            *self.state.write().unwrap_or_else(|e| e.into_inner()) = "disconnected".to_string();
         } else {
-            *self.state.write().unwrap() = "disabled".to_string();
+            *self.state.write().unwrap_or_else(|e| e.into_inner()) = "disabled".to_string();
         }
-        *self.endpoint.write().unwrap() = None;
+        *self.endpoint.write().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
@@ -568,7 +675,7 @@ impl WarpManager {
         {
             return;
         }
-        let prev = self.current_network_key.read().unwrap().clone();
+        let prev = self.current_network_key.read().unwrap_or_else(|e| e.into_inner()).clone();
         if prev.as_deref() == Some(new_network_key.as_str()) {
             return;
         }
@@ -585,7 +692,7 @@ impl WarpManager {
     }
 
     fn pool_totals(&self) -> (u64, u64, String) {
-        let guard = self.workers.read().unwrap();
+        let guard = self.workers.read().unwrap_or_else(|e| e.into_inner());
         let mut rx = 0u64;
         let mut tx = 0u64;
         let mut parts = Vec::new();
@@ -604,7 +711,7 @@ impl WarpManager {
                 let ep = w
                     .endpoint_label
                     .read()
-                    .unwrap()
+                    .unwrap_or_else(|e| e.into_inner())
                     .clone()
                     .unwrap_or_else(|| "?".to_string());
                 parts.push(format!("{}={ep}:rx={wrx}B/tx={wtx}B{dedup_suffix}", w.id));
@@ -619,12 +726,12 @@ impl WarpManager {
         if !self.enabled.load(Ordering::Relaxed) || !self.running.load(Ordering::Relaxed) {
             return;
         }
-        let guard = self.workers.read().unwrap();
+        let guard = self.workers.read().unwrap_or_else(|e| e.into_inner());
         let mut udp_eps = Vec::new();
         let mut h2_eps = Vec::new();
         for w in guard.iter() {
             if w.healthy.load(Ordering::Relaxed) {
-                if let Some(ep) = w.endpoint_label.read().unwrap().clone() {
+                if let Some(ep) = w.endpoint_label.read().unwrap_or_else(|e| e.into_inner()).clone() {
                     match w.kind {
                         WorkerKind::Udp => udp_eps.push(ep),
                         WorkerKind::MasqueH2 => h2_eps.push(ep),
@@ -643,13 +750,13 @@ impl WarpManager {
                 (0, _) => h2_eps[0].clone(),
                 _ => "pool".to_string(),
             };
-            *self.endpoint.write().unwrap() = Some(summary);
-            *self.state.write().unwrap() = "connected".to_string();
-            *self.last_error.write().unwrap() = None;
+            *self.endpoint.write().unwrap_or_else(|e| e.into_inner()) = Some(summary);
+            *self.state.write().unwrap_or_else(|e| e.into_inner()) = "connected".to_string();
+            *self.last_error.write().unwrap_or_else(|e| e.into_inner()) = None;
             self.ready_notify.notify_waiters();
         } else {
-            *self.endpoint.write().unwrap() = None;
-            *self.state.write().unwrap() = "connecting".to_string();
+            *self.endpoint.write().unwrap_or_else(|e| e.into_inner()) = None;
+            *self.state.write().unwrap_or_else(|e| e.into_inner()) = "connecting".to_string();
         }
         jni_bridge::emit_status_event();
     }
@@ -672,19 +779,37 @@ impl WarpManager {
         dst_port: u16,
         is_media_stream: bool,
     ) -> Result<WarpTcpStream, String> {
+        self.connect_tcp_excluding(dst_ip, dst_port, is_media_stream, None)
+            .await
+    }
+
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub async fn connect_tcp_excluding(
+        &self,
+        dst_ip: Ipv4Addr,
+        dst_port: u16,
+        is_media_stream: bool,
+        exclude_worker_id: Option<&str>,
+    ) -> Result<WarpTcpStream, String> {
         let ready: Vec<Arc<WorkerSlot>> = {
-            let guard = self.workers.read().unwrap();
+            let guard = self.workers.read().unwrap_or_else(|e| e.into_inner());
             guard
                 .iter()
                 .filter(|w| {
-                    w.healthy.load(Ordering::Relaxed) && w.connect_tx.read().unwrap().is_some()
+                    w.healthy.load(Ordering::Relaxed)
+                        && w.connect_tx.read().unwrap_or_else(|e| e.into_inner()).is_some()
+                        && exclude_worker_id.is_none_or(|ex| w.id != ex)
                 })
                 .cloned()
                 .collect()
         };
 
         if ready.is_empty() {
-            return Err("WARP pool has no ready workers".to_string());
+            return Err(if exclude_worker_id.is_some() {
+                "WARP pool has no other healthy worker".to_string()
+            } else {
+                "WARP pool has no ready workers".to_string()
+            });
         }
 
         let h2_ready: Vec<Arc<WorkerSlot>> = ready
@@ -704,7 +829,7 @@ impl WarpManager {
         let is_cellular = self
             .current_network_key
             .read()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .as_deref()
             .map(|k| self.effective_is_cellular(k))
             .unwrap_or_else(|| self.effective_is_cellular(""));
@@ -720,7 +845,7 @@ impl WarpManager {
 
         let mut last_err = "WARP connect failed".to_string();
         for worker in candidates.into_iter().take(3) {
-            let Some(tx) = worker.connect_tx.read().unwrap().clone() else {
+            let Some(tx) = worker.connect_tx.read().unwrap_or_else(|e| e.into_inner()).clone() else {
                 continue;
             };
             let (reply_tx, reply_rx) = oneshot::channel();
@@ -740,8 +865,9 @@ impl WarpManager {
             worker.wake_notify.notify_one();
 
             match tokio::time::timeout(connect_wait, reply_rx).await {
-                Ok(Ok(Ok(stream))) => {
+                Ok(Ok(Ok(mut stream))) => {
                     worker.recent_failures.store(0, Ordering::Relaxed);
+                    stream.worker_id = worker.id.clone();
                     return Ok(stream);
                 }
                 Ok(Ok(Err(e))) => {
@@ -795,7 +921,16 @@ impl WarpManager {
                     if buf.len() >= 2 {
                         let expected = u16::from_be_bytes([buf[0], buf[1]]) as usize;
                         if expected >= 12 && buf.len() >= 2 + expected {
-                            return Some(buf[2..2 + expected].to_vec());
+                            let resp = &buf[2..2 + expected];
+                            if validate_dns_wire_response(query_wire, resp) {
+                                return Some(resp.to_vec());
+                            }
+                            diagnostics::record(
+                                "WARN",
+                                "warp",
+                                "Rejected invalid DNS fallback response from 1.1.1.1:53 via tunnel",
+                            );
+                            return None;
                         }
                     }
                     if buf.len() > 8192 {
@@ -809,7 +944,7 @@ impl WarpManager {
     }
 
     fn has_healthy_h2(&self) -> bool {
-        let guard = self.workers.read().unwrap();
+        let guard = self.workers.read().unwrap_or_else(|e| e.into_inner());
         guard
             .iter()
             .any(|w| w.kind == WorkerKind::MasqueH2 && w.healthy.load(Ordering::Relaxed))
@@ -915,7 +1050,7 @@ impl WarpManager {
                 .await;
 
             slot.set_inactive();
-            self.active_endpoints.lock().unwrap().remove(&chosen_ep);
+            self.active_endpoints.lock().unwrap_or_else(|e| e.into_inner()).remove(&chosen_ep);
             self.refresh_summary_state();
 
             if !outcome.stalled || *shutdown_rx.borrow() || !self.enabled.load(Ordering::Relaxed) {
@@ -958,18 +1093,18 @@ impl WarpManager {
     }
 
     fn has_other_healthy_h2(&self, exclude_id: &str) -> bool {
-        let guard = self.workers.read().unwrap();
+        let guard = self.workers.read().unwrap_or_else(|e| e.into_inner());
         guard.iter().any(|w| {
             w.kind == WorkerKind::MasqueH2
                 && w.id != exclude_id
                 && w.healthy.load(Ordering::Relaxed)
-                && w.connect_tx.read().unwrap().is_some()
+                && w.connect_tx.read().unwrap_or_else(|e| e.into_inner()).is_some()
         })
     }
 
     fn mark_masque_sni_bad(&self, network_key: &str, sni: &str) {
         let now = Instant::now();
-        let mut guard = self.bad_masque_snis.lock().unwrap();
+        let mut guard = self.bad_masque_snis.lock().unwrap_or_else(|e| e.into_inner());
         if guard.len() > 128 {
             guard.retain(|_, &mut until| until > now);
         }
@@ -982,7 +1117,7 @@ impl WarpManager {
     fn clear_masque_sni_bad(&self, network_key: &str, sni: &str) {
         self.bad_masque_snis
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .remove(&(network_key.to_string(), sni.to_string()));
     }
 
@@ -992,7 +1127,7 @@ impl WarpManager {
         list: Vec<(String, String, bool)>,
         now: Instant,
     ) -> Vec<(String, String, bool)> {
-        let guard = self.bad_masque_snis.lock().unwrap();
+        let guard = self.bad_masque_snis.lock().unwrap_or_else(|e| e.into_inner());
         let mut fresh = Vec::with_capacity(list.len());
         let mut cooled = Vec::new();
         for item in list {
@@ -1048,6 +1183,11 @@ impl WarpManager {
             }
         }
         let sni_list = self.order_masque_snis_with_cooldown(network_key, sni_list, Instant::now());
+        let sni_list = self
+            .combo_memory
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .best_sni_order(network_key, sni_list, MASQUE_H2_ENDPOINTS, Instant::now());
 
         // Pass 1: primary 162.159.198.x endpoints (2 attempts for verified/cached SNI, 1 for unverified
         // candidates so dead SNIs fail over in ~6s instead of 18s). Also picks up any SNI newly verified
@@ -1086,13 +1226,30 @@ impl WarpManager {
                         ["direct", "tls_record"]
                     };
                     let mut tried_eps: HashSet<(Ipv4Addr, u16)> = HashSet::new();
+                    let ep_pool = if use_reserve {
+                        MASQUE_H2_RESERVE_ENDPOINTS
+                    } else {
+                        MASQUE_H2_ENDPOINTS
+                    };
                     for _ in 0..max_eps_per_sni {
+                        let preferred_ep = self
+                            .combo_memory
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .best_endpoint_for_sni(
+                                network_key,
+                                &sni,
+                                ep_pool,
+                                &tried_eps,
+                                Instant::now(),
+                            )
+                            .or(if use_reserve { None } else { saved_ep });
                         let Some(((ip, port), edge_guard)) = reserve_next_masque_endpoint(
                             &self.active_masque_ips,
                             &self.masque_res_seq,
                             worker_idx,
                             ep_offset,
-                            if use_reserve { None } else { saved_ep },
+                            preferred_ep,
                             &tried_eps,
                             use_reserve,
                         ) else {
@@ -1207,6 +1364,7 @@ impl WarpManager {
         let mut sni_offset = worker_idx;
         let mut ep_offset = 0usize;
         let mut backoff_ms = 500u64;
+        let mut consecutive_fast_rotations = 0u32;
         let mut net_unreach_attempts = 0u32;
         let mut pending_replacement: Option<tokio::task::JoinHandle<MasqueConnectAttempt>> = None;
 
@@ -1224,7 +1382,7 @@ impl WarpManager {
                         let msg = format!("[{}] MASQUE enrollment failed: {e}", slot.id);
                         diagnostics::record("WARN", "warp_h2", &msg);
                         if !self.has_healthy_h2() {
-                            *self.last_error.write().unwrap() = Some(msg);
+                            *self.last_error.write().unwrap_or_else(|e| e.into_inner()) = Some(msg);
                             jni_bridge::emit_status_event();
                         }
                         tokio::select! {
@@ -1287,7 +1445,7 @@ impl WarpManager {
                 MasqueConnectAttempt::Exhausted => {
                     net_unreach_attempts = 0;
                     if !self.has_healthy_h2() {
-                        *self.last_error.write().unwrap() = Some(format!(
+                        *self.last_error.write().unwrap_or_else(|e| e.into_inner()) = Some(format!(
                             "[{}] все кандидаты MASQUE H2 недоступны, повтор...",
                             slot.id
                         ));
@@ -1335,9 +1493,32 @@ impl WarpManager {
                 )
                 .await;
 
+            let used_ep = (_edge_guard.ip, _edge_guard.port);
             slot.set_inactive();
             drop(_edge_guard);
             self.refresh_summary_state();
+
+            {
+                let mut mem = self.combo_memory.lock().unwrap_or_else(|e| e.into_inner());
+                let now_combo = Instant::now();
+                if outcome.useful_rx_bytes >= MASQUE_COMBO_GOOD_TCP_RX_MIN_BYTES {
+                    mem.record_good_rx(
+                        &network_key,
+                        used_ep,
+                        &used_sni,
+                        outcome.useful_rx_bytes,
+                        now_combo,
+                    );
+                }
+                if matches!(outcome.reason, "zero_rx_resets" | "tx_without_rx") {
+                    if outcome.reason == "tx_without_rx" {
+                        self.dead_tx_without_rx.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        self.dead_zero_rx_resets.fetch_add(1, Ordering::Relaxed);
+                    }
+                    mem.record_failure(&network_key, used_ep, &used_sni, outcome.reason, now_combo);
+                }
+            }
 
             if !outcome.stalled || *shutdown_rx.borrow() || !self.enabled.load(Ordering::Relaxed) {
                 if let Some(h) = outcome.replacement_handle {
@@ -1351,20 +1532,40 @@ impl WarpManager {
             } else {
                 ep_offset = ep_offset.wrapping_add(1);
             }
-            pending_replacement = outcome.replacement_handle;
+            if outcome.reason == "tx_without_rx" || outcome.uptime < Duration::from_secs(15) {
+                consecutive_fast_rotations = consecutive_fast_rotations.saturating_add(1).min(6);
+            } else {
+                consecutive_fast_rotations = 0;
+            }
+            let rot_backoff_ms = fast_rotation_backoff_ms(consecutive_fast_rotations);
+            if rot_backoff_ms > 0 {
+                if let Some(h) = outcome.replacement_handle {
+                    h.abort();
+                }
+                pending_replacement = None;
+            } else {
+                pending_replacement = outcome.replacement_handle;
+            }
             diagnostics::record(
                 "WARN",
                 "warp_h2",
                 format!(
-                    "[{}] H2 loop ended ({}) in {used_sni}/{used_mode} after {}s, rx={}B (payload={}B), tx={}B -> rotating...",
+                    "[{}] H2 loop ended ({}) in {used_sni}/{used_mode} after {}s, rx={}B (tcp_payload={}B), tx={}B, backoff={}ms -> rotating...",
                     slot.id,
                     outcome.reason,
                     outcome.uptime.as_secs(),
                     outcome.rx_bytes,
                     outcome.useful_rx_bytes,
-                    outcome.tx_bytes
+                    outcome.tx_bytes,
+                    rot_backoff_ms
                 ),
             );
+            if rot_backoff_ms > 0 {
+                tokio::select! {
+                    _ = shutdown_rx.changed() => break,
+                    _ = tokio::time::sleep(Duration::from_millis(rot_backoff_ms)) => {}
+                }
+            }
         }
 
         if let Some(h) = pending_replacement {
@@ -1534,12 +1735,12 @@ impl WarpManager {
             let cache_key = format!("warp_endpoint_{network_key}");
             if let Ok(Some(cached_str)) = self.db.get_setting(&cache_key) {
                 if let Ok(ep) = cached_str.parse::<SocketAddr>() {
-                    let in_use = self.active_endpoints.lock().unwrap().contains(&ep);
+                    let in_use = self.active_endpoints.lock().unwrap_or_else(|e| e.into_inner()).contains(&ep);
                     if !excluded.contains(&ep) && !in_use {
                         if let Some((sock, tunn)) =
                             probe_warp_endpoint(account, ep, Duration::from_millis(900)).await
                         {
-                            self.active_endpoints.lock().unwrap().insert(ep);
+                            self.active_endpoints.lock().unwrap_or_else(|e| e.into_inner()).insert(ep);
                             return Some((sock, tunn, ep));
                         }
                     }
@@ -1548,7 +1749,7 @@ impl WarpManager {
         }
 
         let candidates: Vec<SocketAddr> = {
-            let in_use = self.active_endpoints.lock().unwrap();
+            let in_use = self.active_endpoints.lock().unwrap_or_else(|e| e.into_inner());
             build_candidate_endpoints(44, slot_idx)
                 .into_iter()
                 .filter(|ep| !excluded.contains(ep) && !in_use.contains(ep))
@@ -1589,7 +1790,7 @@ impl WarpManager {
                 if let Some((fresh_sock, fresh_tunn)) =
                     probe_warp_endpoint(account, winning_ep, Duration::from_millis(1200)).await
                 {
-                    self.active_endpoints.lock().unwrap().insert(winning_ep);
+                    self.active_endpoints.lock().unwrap_or_else(|e| e.into_inner()).insert(winning_ep);
                     return Some((fresh_sock, fresh_tunn, winning_ep));
                 }
             }
@@ -1899,6 +2100,13 @@ impl WarpManager {
         let mut throttle_win_zero_rx_resets: u32 = 0;
         let mut last_useful_rx_at = Instant::now();
         let mut last_tx_at = Instant::now();
+        let mut first_tx_at: Option<Instant> = None;
+        let mut first_useful_rx_ttfb: Option<Duration> = None;
+        let mut tx_no_rx_detector = TxWithoutRxDetector::new(
+            Instant::now(),
+            MASQUE_TX_WITHOUT_RX_WINDOW,
+            MASQUE_TX_WITHOUT_RX_MIN_BYTES,
+        );
         let mut last_liveness_probe_at: Option<Instant> = None;
         let mut tx_pkts_since_useful_rx: u32 = 0;
         let mut stalled = false;
@@ -1936,10 +2144,20 @@ impl WarpManager {
                             let len = ip_pkt.len() as u64;
                             total_rx_bytes += len;
                             slot.rx_bytes.fetch_add(len, Ordering::Relaxed);
-                            let payload_len = ipv4_useful_rx_payload_len(&ip_pkt);
+                            let payload_len = ipv4_useful_tcp_rx_payload_len(&ip_pkt);
                             if payload_len > 0 {
+                                let now_rx = Instant::now();
+                                if first_useful_rx_ttfb.is_none() {
+                                    let origin = first_tx_at.unwrap_or(loop_started_at);
+                                    let ttfb = now_rx.saturating_duration_since(origin);
+                                    first_useful_rx_ttfb = Some(ttfb);
+                                    let ttfb_ms = u64::try_from(ttfb.as_millis()).unwrap_or(u64::MAX);
+                                    self.ttfb_sum_ms
+                                        .fetch_add(ttfb_ms, Ordering::Relaxed);
+                                    self.ttfb_samples.fetch_add(1, Ordering::Relaxed);
+                                }
                                 useful_rx_bytes += payload_len as u64;
-                                last_useful_rx_at = Instant::now();
+                                last_useful_rx_at = now_rx;
                                 tx_pkts_since_useful_rx = 0;
                                 consecutive_connect_timeouts = 0;
                                 consecutive_zero_rx_resets = 0;
@@ -1949,10 +2167,20 @@ impl WarpManager {
                                 let mlen = more.len() as u64;
                                 total_rx_bytes += mlen;
                                 slot.rx_bytes.fetch_add(mlen, Ordering::Relaxed);
-                                let mpayload = ipv4_useful_rx_payload_len(&more);
+                                let mpayload = ipv4_useful_tcp_rx_payload_len(&more);
                                 if mpayload > 0 {
+                                    let now_rx = Instant::now();
+                                    if first_useful_rx_ttfb.is_none() {
+                                        let origin = first_tx_at.unwrap_or(loop_started_at);
+                                        let ttfb = now_rx.saturating_duration_since(origin);
+                                        first_useful_rx_ttfb = Some(ttfb);
+                                        let ttfb_ms = u64::try_from(ttfb.as_millis()).unwrap_or(u64::MAX);
+                                        self.ttfb_sum_ms
+                                            .fetch_add(ttfb_ms, Ordering::Relaxed);
+                                        self.ttfb_samples.fetch_add(1, Ordering::Relaxed);
+                                    }
                                     useful_rx_bytes += mpayload as u64;
-                                    last_useful_rx_at = Instant::now();
+                                    last_useful_rx_at = now_rx;
                                     tx_pkts_since_useful_rx = 0;
                                     consecutive_connect_timeouts = 0;
                                     consecutive_zero_rx_resets = 0;
@@ -2029,7 +2257,11 @@ impl WarpManager {
                 }
                 total_tx_bytes += len;
                 slot.tx_bytes.fetch_add(len, Ordering::Relaxed);
-                last_tx_at = Instant::now();
+                let now_tx = Instant::now();
+                if first_tx_at.is_none() {
+                    first_tx_at = Some(now_tx);
+                }
+                last_tx_at = now_tx;
                 tx_pkts_since_useful_rx = tx_pkts_since_useful_rx.saturating_add(1);
             }
 
@@ -2076,6 +2308,32 @@ impl WarpManager {
                 consecutive_zero_rx_resets,
                 is_cellular,
             );
+
+            if health == MasqueHealthDecision::Healthy {
+                if let Some(trigger) = tx_no_rx_detector.observe(
+                    Instant::now(),
+                    !sessions.is_empty(),
+                    total_tx_bytes,
+                    useful_rx_bytes,
+                ) {
+                    let ttfb_str = first_useful_rx_ttfb
+                        .map(|d| format!("{}ms", d.as_millis()))
+                        .unwrap_or_else(|| "none".to_string());
+                    diagnostics::record(
+                        "WARN",
+                        "warp_h2",
+                        format!(
+                            "[{}] fast dead-worker (tx_without_rx): tx=+{}B, tcp_rx=0B over {}ms (ttfb={ttfb_str}, sni={}) -> rotating",
+                            slot.id,
+                            trigger.tx_delta,
+                            trigger.elapsed.as_millis(),
+                            tun.sni,
+                        ),
+                    );
+                    self.mark_masque_sni_bad(&network_key, &tun.sni);
+                    health = MasqueHealthDecision::Rotate("tx_without_rx");
+                }
+            }
 
             if sessions.is_empty() {
                 throttle_win_start = Instant::now();
@@ -2207,8 +2465,8 @@ impl WarpManager {
 struct MasqueEdgeReservation {
     active_ips: Arc<Mutex<HashMap<u64, Ipv4Addr>>>,
     id: u64,
-    #[cfg_attr(not(test), allow(dead_code))]
     ip: Ipv4Addr,
+    port: u16,
 }
 
 impl Drop for MasqueEdgeReservation {
@@ -2228,7 +2486,7 @@ fn reserve_next_masque_endpoint(
     tried_eps: &HashSet<(Ipv4Addr, u16)>,
     use_reserve: bool,
 ) -> Option<((Ipv4Addr, u16), MasqueEdgeReservation)> {
-    let mut guard = active_ips.lock().unwrap();
+    let mut guard = active_ips.lock().unwrap_or_else(|e| e.into_inner());
     let in_use: HashSet<Ipv4Addr> = guard.values().copied().collect();
     let mut ep_list = if use_reserve {
         select_masque_reserve_endpoints(worker_idx, ep_offset, &in_use)
@@ -2254,6 +2512,7 @@ fn reserve_next_masque_endpoint(
             active_ips: Arc::clone(active_ips),
             id,
             ip: chosen.0,
+            port: chosen.1,
         },
     ))
 }
@@ -2534,6 +2793,317 @@ fn build_masque_liveness_probe_pkt(src_ipv4: Ipv4Addr) -> Vec<u8> {
     )
 }
 
+/// Per-network memory of working and penalized `(endpoint, sni)` pairs.
+const MASQUE_COMBO_GOOD_TCP_RX_MIN_BYTES: u64 = 32 * 1024;
+const MASQUE_COMBO_PENALTY_STEP: u32 = 100;
+const MASQUE_COMBO_PENALTY_MAX: u32 = 600;
+const MASQUE_COMBO_PENALTY_DECAY_PER_SEC: u32 = 1;
+const MASQUE_COMBO_MAX_ENTRIES_PER_NET: usize = 64;
+const MASQUE_COMBO_MAX_NETWORKS: usize = 16;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct MasqueComboKey {
+    endpoint: (Ipv4Addr, u16),
+    sni: String,
+}
+
+#[derive(Debug, Clone)]
+struct MasqueComboStats {
+    good_rx_count: u32,
+    last_good_rx_bytes: u64,
+    penalty: u32,
+    penalty_updated_at: Instant,
+    last_touched_at: Instant,
+}
+
+impl MasqueComboStats {
+    fn effective_penalty(&self, now: Instant) -> u32 {
+        let elapsed_secs = now.saturating_duration_since(self.penalty_updated_at).as_secs();
+        let decay = (elapsed_secs.min(u32::MAX as u64) as u32)
+            .saturating_mul(MASQUE_COMBO_PENALTY_DECAY_PER_SEC);
+        self.penalty.saturating_sub(decay)
+    }
+}
+
+#[derive(Debug, Default)]
+struct MasqueComboMemory {
+    by_network: HashMap<String, HashMap<MasqueComboKey, MasqueComboStats>>,
+}
+
+impl MasqueComboMemory {
+    fn new() -> Self {
+        Self {
+            by_network: HashMap::new(),
+        }
+    }
+
+    fn ensure_network_bucket(
+        &mut self,
+        network_key: &str,
+    ) -> &mut HashMap<MasqueComboKey, MasqueComboStats> {
+        if !self.by_network.contains_key(network_key)
+            && self.by_network.len() >= MASQUE_COMBO_MAX_NETWORKS
+        {
+            if let Some(oldest_net) = self
+                .by_network
+                .iter()
+                .min_by_key(|(_, m)| m.values().map(|v| v.last_touched_at).max())
+                .map(|(k, _)| k.clone())
+            {
+                self.by_network.remove(&oldest_net);
+            }
+        }
+        self.by_network.entry(network_key.to_string()).or_default()
+    }
+
+    fn evict_if_full(bucket: &mut HashMap<MasqueComboKey, MasqueComboStats>) {
+        if bucket.len() >= MASQUE_COMBO_MAX_ENTRIES_PER_NET {
+            if let Some(oldest_key) = bucket
+                .iter()
+                .min_by_key(|(_, v)| v.last_touched_at)
+                .map(|(k, _)| k.clone())
+            {
+                bucket.remove(&oldest_key);
+            }
+        }
+    }
+
+    /// Rewards an `(endpoint, sni)` pair once it actually carried >= 32 KiB of useful TCP RX.
+    fn record_good_rx(
+        &mut self,
+        network_key: &str,
+        endpoint: (Ipv4Addr, u16),
+        sni: &str,
+        useful_tcp_rx: u64,
+        now: Instant,
+    ) -> bool {
+        if useful_tcp_rx < MASQUE_COMBO_GOOD_TCP_RX_MIN_BYTES {
+            return false;
+        }
+        let bucket = self.ensure_network_bucket(network_key);
+        let key = MasqueComboKey {
+            endpoint,
+            sni: sni.to_string(),
+        };
+        if !bucket.contains_key(&key) {
+            Self::evict_if_full(bucket);
+        }
+        let entry = bucket.entry(key).or_insert(MasqueComboStats {
+            good_rx_count: 0,
+            last_good_rx_bytes: 0,
+            penalty: 0,
+            penalty_updated_at: now,
+            last_touched_at: now,
+        });
+        let eff = entry.effective_penalty(now);
+        entry.good_rx_count = entry.good_rx_count.saturating_add(1);
+        entry.last_good_rx_bytes = useful_tcp_rx;
+        entry.penalty = eff / 2;
+        entry.penalty_updated_at = now;
+        entry.last_touched_at = now;
+        true
+    }
+
+    /// Penalizes an `(endpoint, sni)` pair for `zero_rx_resets` or `tx_without_rx` failures.
+    fn record_failure(
+        &mut self,
+        network_key: &str,
+        endpoint: (Ipv4Addr, u16),
+        sni: &str,
+        reason: &str,
+        now: Instant,
+    ) -> bool {
+        if !matches!(reason, "zero_rx_resets" | "tx_without_rx") {
+            return false;
+        }
+        let bucket = self.ensure_network_bucket(network_key);
+        let key = MasqueComboKey {
+            endpoint,
+            sni: sni.to_string(),
+        };
+        if !bucket.contains_key(&key) {
+            Self::evict_if_full(bucket);
+        }
+        let entry = bucket.entry(key).or_insert(MasqueComboStats {
+            good_rx_count: 0,
+            last_good_rx_bytes: 0,
+            penalty: 0,
+            penalty_updated_at: now,
+            last_touched_at: now,
+        });
+        let eff = entry.effective_penalty(now);
+        entry.penalty = eff
+            .saturating_add(MASQUE_COMBO_PENALTY_STEP)
+            .min(MASQUE_COMBO_PENALTY_MAX);
+        entry.penalty_updated_at = now;
+        entry.last_touched_at = now;
+        true
+    }
+
+    /// Returns a sortable rank `(tier, effective_penalty, neg_good_rx_count, age_rank)`
+    /// where smaller is better:
+    /// - tier 0: confirmed good TCP RX and 0 effective penalty
+    /// - tier 1: unknown / unpenalized (0 effective penalty)
+    /// - tier 2: currently penalized (sorted by lowest effective penalty, then oldest penalty)
+    fn pair_rank(
+        bucket: Option<&HashMap<MasqueComboKey, MasqueComboStats>>,
+        endpoint: (Ipv4Addr, u16),
+        sni: &str,
+        now: Instant,
+    ) -> (u8, u32, u32, u64) {
+        let Some(stats) = bucket.and_then(|b| {
+            b.get(&MasqueComboKey {
+                endpoint,
+                sni: sni.to_string(),
+            })
+        }) else {
+            return (1, 0, u32::MAX, 0);
+        };
+        let eff = stats.effective_penalty(now);
+        if eff == 0 && stats.good_rx_count > 0 {
+            (0, 0, u32::MAX.saturating_sub(stats.good_rx_count), 0)
+        } else if eff == 0 {
+            (1, 0, u32::MAX, 0)
+        } else {
+            // Older penalty gets a smaller sort key (inverted elapsed seconds)
+            let elapsed_secs = now
+                .saturating_duration_since(stats.penalty_updated_at)
+                .as_secs();
+            (2, eff, u32::MAX, u64::MAX.saturating_sub(elapsed_secs))
+        }
+    }
+
+    fn best_sni_order(
+        &self,
+        network_key: &str,
+        candidates: Vec<(String, String, bool)>,
+        endpoints: &[(Ipv4Addr, u16)],
+        now: Instant,
+    ) -> Vec<(String, String, bool)> {
+        let bucket = self.by_network.get(network_key);
+        if bucket.is_none() || endpoints.is_empty() {
+            return candidates;
+        }
+        let mut indexed: Vec<_> = candidates
+            .into_iter()
+            .enumerate()
+            .map(|(idx, item)| {
+                let best_rank = endpoints
+                    .iter()
+                    .map(|&ep| Self::pair_rank(bucket, ep, &item.0, now))
+                    .min()
+                    .unwrap_or((1, 0, u32::MAX, 0));
+                (idx, best_rank, item)
+            })
+            .collect();
+        indexed.sort_by_key(|(idx, rank, _)| (*rank, *idx));
+        indexed.into_iter().map(|(_, _, item)| item).collect()
+    }
+
+    fn best_endpoint_for_sni(
+        &self,
+        network_key: &str,
+        sni: &str,
+        endpoints: &[(Ipv4Addr, u16)],
+        tried: &HashSet<(Ipv4Addr, u16)>,
+        now: Instant,
+    ) -> Option<(Ipv4Addr, u16)> {
+        let bucket = self.by_network.get(network_key)?;
+        endpoints
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|(_, ep)| !tried.contains(ep))
+            .min_by_key(|(idx, ep)| (Self::pair_rank(Some(bucket), *ep, sni, now), *idx))
+            .map(|(_, ep)| ep)
+    }
+}
+
+/// Window and minimum TX growth for fast dead-worker detection (`tx_without_rx`) on both Wi-Fi and cellular.
+const MASQUE_TX_WITHOUT_RX_WINDOW: Duration = Duration::from_secs(5);
+const MASQUE_TX_WITHOUT_RX_MIN_BYTES: u64 = 8 * 1024;
+const MASQUE_FAST_ROTATE_BACKOFF_CAP_MS: u64 = 8_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TxWithoutRxTrigger {
+    elapsed: Duration,
+    tx_delta: u64,
+}
+
+/// Pure, clock-injected detector for workers whose TX grows while useful TCP RX stalls at 0.
+#[derive(Debug, Clone)]
+struct TxWithoutRxDetector {
+    window: Duration,
+    min_tx_bytes: u64,
+    win_start: Instant,
+    win_tx_start: u64,
+    win_tcp_rx_start: u64,
+}
+
+impl TxWithoutRxDetector {
+    fn new(now: Instant, window: Duration, min_tx_bytes: u64) -> Self {
+        Self {
+            window,
+            min_tx_bytes,
+            win_start: now,
+            win_tx_start: 0,
+            win_tcp_rx_start: 0,
+        }
+    }
+
+    fn reset(&mut self, now: Instant, total_tx: u64, useful_tcp_rx: u64) {
+        self.win_start = now;
+        self.win_tx_start = total_tx;
+        self.win_tcp_rx_start = useful_tcp_rx;
+    }
+
+    fn observe(
+        &mut self,
+        now: Instant,
+        has_active_sessions: bool,
+        total_tx: u64,
+        useful_tcp_rx: u64,
+    ) -> Option<TxWithoutRxTrigger> {
+        if !has_active_sessions {
+            self.reset(now, total_tx, useful_tcp_rx);
+            return None;
+        }
+        if useful_tcp_rx > self.win_tcp_rx_start {
+            self.reset(now, total_tx, useful_tcp_rx);
+            return None;
+        }
+        let elapsed = now.saturating_duration_since(self.win_start);
+        let tx_delta = total_tx.saturating_sub(self.win_tx_start);
+        if elapsed >= self.window {
+            if tx_delta >= self.min_tx_bytes {
+                return Some(TxWithoutRxTrigger { elapsed, tx_delta });
+            }
+            self.reset(now, total_tx, useful_tcp_rx);
+        }
+        None
+    }
+}
+
+/// Storm-protection backoff for consecutive fast worker rotations:
+/// 1st fast rotation is immediate (0ms), subsequent ones back off exponentially up to 8s.
+fn fast_rotation_backoff_ms(consecutive_fast_rotations: u32) -> u64 {
+    if consecutive_fast_rotations <= 1 {
+        return 0;
+    }
+    let shift = (consecutive_fast_rotations - 2).min(4);
+    (500u64 << shift).min(MASQUE_FAST_ROTATE_BACKOFF_CAP_MS)
+}
+
+/// Returns useful TCP L4 payload length for IPv4 packets (excluding RST and ALL UDP packets).
+/// Used by MASQUE worker stall/TX-without-RX detection so 1.1.1.1:53 UDP liveness probe replies
+/// never mask a dead TCP data plane or reset `consecutive_zero_rx_resets`.
+fn ipv4_useful_tcp_rx_payload_len(ip_pkt: &[u8]) -> usize {
+    if ip_pkt.len() < 20 || (ip_pkt[0] >> 4) != 4 || ip_pkt[9] != 6 {
+        return 0;
+    }
+    ipv4_useful_rx_payload_len(ip_pkt)
+}
+
 /// Returns useful L4 payload length for IPv4 packets.
 /// Pure TCP ACK / SYN-ACK / FIN-ACK / RST packets return 0 so zombie workers
 /// that only receive control packets cannot mask a stall.
@@ -2642,13 +3212,15 @@ fn should_invalidate_masque_sni_cache(outcome: &LoopOutcome) -> bool {
     }
     if matches!(
         outcome.reason,
-        "zero_rx_resets" | "mid_stream_stall" | "connect_timeouts"
+        "zero_rx_resets" | "mid_stream_stall" | "connect_timeouts" | "tx_without_rx"
     ) && outcome.uptime < Duration::from_secs(45)
     {
         return true;
     }
-    matches!(outcome.reason, "zero_rx_resets" | "mid_stream_stall")
-        && outcome.useful_rx_bytes < 131_072
+    matches!(
+        outcome.reason,
+        "zero_rx_resets" | "mid_stream_stall" | "tx_without_rx"
+    ) && outcome.useful_rx_bytes < 131_072
 }
 
 async fn handle_inbound_wg_packet(
@@ -2786,6 +3358,7 @@ fn pump_smoltcp_sessions(
                     sess.client_stream_rx.take(),
                 ) {
                     let _ = reply.send(Ok(WarpTcpStream {
+                        worker_id: String::new(),
                         to_warp_tx: tx,
                         from_warp_rx: rx,
                         wake: wake_notify.clone(),
@@ -3516,6 +4089,75 @@ pub fn is_discord_domain(domain: &str) -> bool {
         || d.ends_with(".discordapp.net")
         || d.ends_with(".discord.media")
         || d.ends_with(".discordstatus.com")
+}
+
+/// Validates a wire-format DNS response against its originating query:
+/// - matching Transaction ID
+/// - QR=1 (response), Opcode=0 (standard query), TC=0 (not truncated)
+/// - RCODE is NOERROR (0) or NXDOMAIN (3)
+/// - QDCOUNT >= 1 and first Question section (QNAME case-insensitively, QTYPE, QCLASS) matches
+#[cfg_attr(not(unix), allow(dead_code))]
+fn validate_dns_wire_response(query: &[u8], resp: &[u8]) -> bool {
+    if query.len() < 12 || resp.len() < 12 {
+        return false;
+    }
+    if query[0..2] != resp[0..2] {
+        return false;
+    }
+    let flags_hi = resp[2];
+    let flags_lo = resp[3];
+    let qr = (flags_hi & 0x80) != 0;
+    let opcode = (flags_hi >> 3) & 0x0F;
+    let tc = (flags_hi & 0x02) != 0;
+    let rcode = flags_lo & 0x0F;
+    if !qr || opcode != 0 || tc || (rcode != 0 && rcode != 3) {
+        return false;
+    }
+    let q_qdcount = u16::from_be_bytes([query[4], query[5]]);
+    let r_qdcount = u16::from_be_bytes([resp[4], resp[5]]);
+    if q_qdcount == 0 || r_qdcount == 0 {
+        return false;
+    }
+    let Some(q_end) = dns_question_end(query, 12) else {
+        return false;
+    };
+    let Some(r_end) = dns_question_end(resp, 12) else {
+        return false;
+    };
+    if q_end != r_end {
+        return false;
+    }
+    let q_qname = &query[12..q_end - 4];
+    let r_qname = &resp[12..r_end - 4];
+    if !q_qname.eq_ignore_ascii_case(r_qname) {
+        return false;
+    }
+    query[q_end - 4..q_end] == resp[r_end - 4..r_end]
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+fn dns_question_end(pkt: &[u8], start: usize) -> Option<usize> {
+    let mut pos = start;
+    loop {
+        let &len = pkt.get(pos)?;
+        if len == 0 {
+            pos += 1;
+            break;
+        }
+        // Reject compression pointers or reserved bits in Question section
+        if (len & 0xC0) != 0 {
+            return None;
+        }
+        pos = pos.checked_add(1 + len as usize)?;
+        if pos > pkt.len() {
+            return None;
+        }
+    }
+    let end = pos.checked_add(4)?;
+    if end > pkt.len() {
+        return None;
+    }
+    Some(end)
 }
 
 #[cfg(test)]
@@ -4304,5 +4946,296 @@ mod tests {
         assert_eq!(wifi_ordered[0].0, "vk.com");
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_validate_dns_wire_response() {
+        // Minimal A query for example.com (TXID = 0x1234)
+        let query: Vec<u8> = vec![
+            0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x07, b'e',
+            b'x', b'a', b'm', b'p', b'l', b'e', 0x03, b'c', b'o', b'm', 0x00, 0x00, 0x01, 0x00,
+            0x01,
+        ];
+        // Valid NOERROR response with matching TXID and question
+        let mut valid_resp = query.clone();
+        valid_resp[2] = 0x81; // QR=1, RD=1
+        valid_resp[3] = 0x80; // RA=1, RCODE=0
+        assert!(validate_dns_wire_response(&query, &valid_resp));
+
+        // Wrong TXID
+        let mut bad_txid = valid_resp.clone();
+        bad_txid[0] = 0x99;
+        assert!(!validate_dns_wire_response(&query, &bad_txid));
+
+        // QR=0 (not a response)
+        let mut not_resp = valid_resp.clone();
+        not_resp[2] = 0x01;
+        assert!(!validate_dns_wire_response(&query, &not_resp));
+
+        // SERVFAIL (RCODE=2)
+        let mut servfail = valid_resp.clone();
+        servfail[3] = 0x82;
+        assert!(!validate_dns_wire_response(&query, &servfail));
+
+        // Mismatched question name
+        let mut bad_q = valid_resp.clone();
+        bad_q[13] = b'x';
+        assert!(!validate_dns_wire_response(&query, &bad_q));
+    }
+
+    #[test]
+    fn test_ipv4_useful_tcp_rx_ignores_dns_liveness_udp_probe() {
+        let udp_probe_reply = crate::tun_router::build_ipv4_udp_packet(
+            Ipv4Addr::new(1, 1, 1, 1),
+            53,
+            Ipv4Addr::new(172, 16, 0, 2),
+            54323,
+            b"dns-liveness-reply",
+        );
+        // General L4 helper sees UDP payload, but TCP-only helper must ignore it (0)
+        assert_eq!(ipv4_useful_rx_payload_len(&udp_probe_reply), 18);
+        assert_eq!(ipv4_useful_tcp_rx_payload_len(&udp_probe_reply), 0);
+
+        // Real TCP payload segment is still counted
+        let payload = b"TLS-ServerHello";
+        let total = (20 + 20 + payload.len()) as u16;
+        let mut tcp = vec![0u8; total as usize];
+        tcp[0] = 0x45;
+        tcp[2..4].copy_from_slice(&total.to_be_bytes());
+        tcp[9] = 6;
+        tcp[32] = 0x50;
+        tcp[33] = 0x18; // PSH+ACK
+        tcp[40..].copy_from_slice(payload);
+        assert_eq!(ipv4_useful_tcp_rx_payload_len(&tcp), payload.len());
+    }
+
+    #[test]
+    fn test_tx_without_rx_detector_clock_injected_and_udp_probe_immune() {
+        let t0 = Instant::now();
+        let mut det = TxWithoutRxDetector::new(
+            t0,
+            MASQUE_TX_WITHOUT_RX_WINDOW,
+            MASQUE_TX_WITHOUT_RX_MIN_BYTES,
+        );
+
+        // Idle worker never triggers even if time passes
+        assert!(det.observe(t0 + Duration::from_secs(10), false, 0, 0).is_none());
+
+        // Active sessions start at t=10s; UDP 1.1.1.1:53 liveness replies arrive,
+        // so useful_tcp_rx stays 0 while TX grows to 12 KB over 5s.
+        let t_start = t0 + Duration::from_secs(10);
+        assert!(det.observe(t_start + Duration::from_secs(2), true, 6_000, 0).is_none());
+        assert!(det.observe(t_start + Duration::from_secs(4), true, 10_000, 0).is_none());
+        let trig = det
+            .observe(t_start + Duration::from_secs(5), true, 12_000, 0)
+            .expect("must trigger tx_without_rx at 5s when TX >= 8KB and TCP RX == 0");
+        assert_eq!(trig.elapsed, Duration::from_secs(5));
+        assert_eq!(trig.tx_delta, 12_000);
+
+        // Real TCP RX resets the window; low TX (< 8KB) over 5s does not trigger
+        let t_ok = t_start + Duration::from_secs(6);
+        assert!(det.observe(t_ok, true, 12_000, 360_000).is_none());
+        assert!(det.observe(t_ok + Duration::from_secs(5), true, 16_000, 360_000).is_none());
+
+        // After window slides at t_ok+5s (tx=16_000, rx=360_000), a mid-stream stall
+        // (+9KB TX with 0 new TCP RX over 5s) triggers cleanly
+        let mid_trig = det
+            .observe(t_ok + Duration::from_secs(10), true, 25_000, 360_000)
+            .expect("must detect mid-stream stall after previous 360KB RX");
+        assert_eq!(mid_trig.tx_delta, 9_000);
+    }
+
+    #[test]
+    fn test_fast_rotation_backoff_and_sni_invalidation_for_tx_without_rx() {
+        assert_eq!(fast_rotation_backoff_ms(0), 0);
+        assert_eq!(fast_rotation_backoff_ms(1), 0);
+        assert_eq!(fast_rotation_backoff_ms(2), 500);
+        assert_eq!(fast_rotation_backoff_ms(3), 1_000);
+        assert_eq!(fast_rotation_backoff_ms(4), 2_000);
+        assert_eq!(fast_rotation_backoff_ms(5), 4_000);
+        assert_eq!(fast_rotation_backoff_ms(6), 8_000);
+        assert_eq!(fast_rotation_backoff_ms(20), 8_000);
+
+        assert!(should_invalidate_masque_sni_cache(&LoopOutcome {
+            stalled: true,
+            rx_bytes: 4_024,
+            useful_rx_bytes: 0,
+            tx_bytes: 50_571,
+            uptime: Duration::from_secs(6),
+            reason: "tx_without_rx",
+            replacement_handle: None,
+        }));
+    }
+
+    #[test]
+    fn test_masque_combo_memory_rewards_tcp_rx_and_penalizes_failures() {
+        let t0 = Instant::now();
+        let mut mem = MasqueComboMemory::new();
+        let ep_a = (Ipv4Addr::new(162, 159, 198, 2), 443);
+        let ep_b = (Ipv4Addr::new(162, 159, 198, 3), 443);
+        let eps = [ep_a, ep_b];
+
+        // Below 32 KiB threshold (e.g. tiny packets) must NOT reward a pair
+        assert!(!mem.record_good_rx("wifi_rtk", ep_a, "ozon.ru", 2_048, t0));
+        // >= 32 KiB real TCP RX rewards (ep_b, "apple.com")
+        assert!(mem.record_good_rx("wifi_rtk", ep_b, "apple.com", 64 * 1024, t0));
+        // Penalize (ep_a, "ozon.ru") and (ep_b, "ozon.ru") for zero_rx_resets / tx_without_rx
+        assert!(mem.record_failure("wifi_rtk", ep_a, "ozon.ru", "zero_rx_resets", t0));
+        assert!(mem.record_failure("wifi_rtk", ep_b, "ozon.ru", "tx_without_rx", t0));
+
+        let cands = vec![
+            ("ozon.ru".to_string(), "direct".to_string(), false),
+            ("vk.com".to_string(), "direct".to_string(), false),
+            ("apple.com".to_string(), "direct".to_string(), false),
+        ];
+        let ordered = mem.best_sni_order("wifi_rtk", cands, &eps, t0 + Duration::from_secs(5));
+        // Priority: confirmed good ("apple.com") > unknown ("vk.com") > penalized ("ozon.ru")
+        assert_eq!(ordered[0].0, "apple.com");
+        assert_eq!(ordered[1].0, "vk.com");
+        assert_eq!(ordered[2].0, "ozon.ru");
+        assert_eq!(
+            mem.best_endpoint_for_sni("wifi_rtk", "apple.com", &eps, &HashSet::new(), t0),
+            Some(ep_b)
+        );
+    }
+
+    #[test]
+    fn test_masque_combo_memory_penalty_decays_over_time() {
+        let t0 = Instant::now();
+        let mut mem = MasqueComboMemory::new();
+        let ep = (Ipv4Addr::new(162, 159, 198, 2), 443);
+        mem.record_failure("wifi_rtk", ep, "ozon.ru", "tx_without_rx", t0);
+
+        let stats = mem
+            .by_network
+            .get("wifi_rtk")
+            .and_then(|b| {
+                b.get(&MasqueComboKey {
+                    endpoint: ep,
+                    sni: "ozon.ru".to_string(),
+                })
+            })
+            .expect("combo entry exists");
+        assert_eq!(stats.effective_penalty(t0), MASQUE_COMBO_PENALTY_STEP);
+        assert_eq!(
+            stats.effective_penalty(t0 + Duration::from_secs(40)),
+            MASQUE_COMBO_PENALTY_STEP - 40
+        );
+        // After full decay window, penalty reaches 0 (not permanently banned)
+        assert_eq!(
+            stats.effective_penalty(t0 + Duration::from_secs(120)),
+            0
+        );
+    }
+
+    #[test]
+    fn test_masque_combo_memory_never_stalls_when_all_pairs_penalized() {
+        let t0 = Instant::now();
+        let mut mem = MasqueComboMemory::new();
+        let ep_a = (Ipv4Addr::new(162, 159, 198, 2), 443);
+        let ep_b = (Ipv4Addr::new(162, 159, 198, 3), 443);
+        let eps = [ep_a, ep_b];
+
+        // Penalize ALL pairs: "ozon.ru" gets penalized twice (200), "vk.com" once at t0 (100)
+        mem.record_failure("wifi_rtk", ep_a, "ozon.ru", "zero_rx_resets", t0);
+        mem.record_failure("wifi_rtk", ep_a, "ozon.ru", "tx_without_rx", t0 + Duration::from_secs(1));
+        mem.record_failure("wifi_rtk", ep_b, "ozon.ru", "zero_rx_resets", t0 + Duration::from_secs(2));
+        mem.record_failure("wifi_rtk", ep_b, "ozon.ru", "tx_without_rx", t0 + Duration::from_secs(3));
+        mem.record_failure("wifi_rtk", ep_a, "vk.com", "zero_rx_resets", t0);
+        mem.record_failure("wifi_rtk", ep_b, "vk.com", "zero_rx_resets", t0 + Duration::from_secs(5));
+
+        let cands = vec![
+            ("ozon.ru".to_string(), "direct".to_string(), false),
+            ("vk.com".to_string(), "direct".to_string(), false),
+        ];
+        let ordered = mem.best_sni_order("wifi_rtk", cands, &eps, t0 + Duration::from_secs(10));
+        // Never empty; least-penalized ("vk.com") comes first, and oldest endpoint (ep_a) is chosen
+        assert_eq!(ordered.len(), 2);
+        assert_eq!(ordered[0].0, "vk.com");
+        assert_eq!(
+            mem.best_endpoint_for_sni(
+                "wifi_rtk",
+                "vk.com",
+                &eps,
+                &HashSet::new(),
+                t0 + Duration::from_secs(10),
+            ),
+            Some(ep_a)
+        );
+    }
+
+    #[test]
+    fn test_warp_telemetry_summary_formatting_zero_and_populated() {
+        let empty = WarpTelemetrySummary {
+            dead_tx_without_rx: 0,
+            dead_zero_rx_resets: 0,
+            ttfb_sum_ms: 0,
+            ttfb_samples: 0,
+            local_dpi_fallbacks: 0,
+            yt_fallback_gate_active: false,
+            active_combos: Vec::new(),
+        };
+        assert_eq!(empty.avg_ttfb_ms(), None);
+        assert_eq!(
+            empty.format_line("warp"),
+            "WARP Telemetry: dead_workers=0 (tx_without_rx=0, zero_rx_resets=0), avg_ttfb=none, local_dpi_fallbacks=0, yt_route=warp (gate=inactive), active_combos=[none]"
+        );
+
+        let populated = WarpTelemetrySummary {
+            dead_tx_without_rx: 2,
+            dead_zero_rx_resets: 1,
+            ttfb_sum_ms: 1_260,
+            ttfb_samples: 3,
+            local_dpi_fallbacks: 7,
+            yt_fallback_gate_active: true,
+            active_combos: vec![
+                "H2:162.159.198.2:443[apple.com](direct)".to_string(),
+                "H2:162.159.198.3:443[vk.com](direct)".to_string(),
+            ],
+        };
+        assert_eq!(populated.avg_ttfb_ms(), Some(420));
+        assert_eq!(
+            populated.format_line("local_dpi"),
+            "WARP Telemetry: dead_workers=3 (tx_without_rx=2, zero_rx_resets=1), avg_ttfb=420ms, local_dpi_fallbacks=7, yt_route=local_dpi (gate=active), active_combos=[H2:162.159.198.2:443[apple.com](direct), H2:162.159.198.3:443[vk.com](direct)]"
+        );
+    }
+
+    #[test]
+    fn test_masque_combo_memory_enforces_entry_and_network_caps() {
+        let t0 = Instant::now();
+        let mut mem = MasqueComboMemory::new();
+
+        // Insert more than MASQUE_COMBO_MAX_ENTRIES_PER_NET (64) entries in one network
+        for i in 0..(MASQUE_COMBO_MAX_ENTRIES_PER_NET + 20) {
+            let ep = (Ipv4Addr::new(162, 159, 198, (i % 250) as u8), 443);
+            let sni = format!("sni-{i}.example");
+            mem.record_failure(
+                "wifi_cap",
+                ep,
+                &sni,
+                "tx_without_rx",
+                t0 + Duration::from_secs(i as u64),
+            );
+        }
+        assert!(
+            mem.by_network
+                .get("wifi_cap")
+                .map(|b| b.len())
+                .unwrap_or(0)
+                <= MASQUE_COMBO_MAX_ENTRIES_PER_NET
+        );
+
+        // Insert more than MASQUE_COMBO_MAX_NETWORKS (16) distinct networks
+        for n in 0..(MASQUE_COMBO_MAX_NETWORKS + 8) {
+            let net = format!("net_{n}");
+            mem.record_failure(
+                &net,
+                (Ipv4Addr::new(162, 159, 198, 2), 443),
+                "ozon.ru",
+                "zero_rx_resets",
+                t0 + Duration::from_secs(100 + n as u64),
+            );
+        }
+        assert!(mem.by_network.len() <= MASQUE_COMBO_MAX_NETWORKS);
     }
 }

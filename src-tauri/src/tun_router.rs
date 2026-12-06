@@ -3,6 +3,9 @@ use std::net::Ipv4Addr;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 #[cfg(unix)]
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+#[cfg(unix)]
 use tokio::sync::watch;
 
 use crate::state::{AppState, VpnLifecycle};
@@ -14,9 +17,7 @@ use std::collections::{HashMap, VecDeque};
 #[cfg(unix)]
 use std::net::{SocketAddr, SocketAddrV4};
 #[cfg(unix)]
-use std::time::Duration;
-#[cfg(unix)]
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::{mpsc, Notify, Semaphore};
 #[cfg(unix)]
 use crate::diagnostics;
 #[cfg(unix)]
@@ -50,12 +51,12 @@ pub fn start_engine(state: Arc<AppState>, tun_fd: i32) -> Result<(), String> {
     #[cfg(unix)]
     {
         let my_gen = state.engine_gen.fetch_add(1, Ordering::SeqCst) + 1;
-        *state.vpn_state.write().unwrap() = VpnLifecycle::Connecting;
-        *state.last_error.write().unwrap() = None;
+        *state.vpn_state.write().unwrap_or_else(|e| e.into_inner()) = VpnLifecycle::Connecting;
+        *state.last_error.write().unwrap_or_else(|e| e.into_inner()) = None;
         state.tun_fd.store(tun_fd, Ordering::SeqCst);
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        *state.shutdown_tx.lock().unwrap() = Some(shutdown_tx);
+        *state.shutdown_tx.lock().unwrap_or_else(|e| e.into_inner()) = Some(shutdown_tx);
 
         let st = state.clone();
         let spawn_res = std::thread::Builder::new()
@@ -74,8 +75,8 @@ pub fn start_engine(state: Arc<AppState>, tun_fd: i32) -> Result<(), String> {
                         let msg = format!("Tokio runtime error: {e}");
                         diagnostics::record("ERROR", "tun", &msg);
                         if st.engine_gen.load(Ordering::SeqCst) == my_gen {
-                            *st.last_error.write().unwrap() = Some(msg);
-                            *st.vpn_state.write().unwrap() = VpnLifecycle::Error;
+                            *st.last_error.write().unwrap_or_else(|e| e.into_inner()) = Some(msg);
+                            *st.vpn_state.write().unwrap_or_else(|e| e.into_inner()) = VpnLifecycle::Error;
                             st.tun_fd.store(-1, Ordering::SeqCst);
                             jni_bridge::emit_status_event();
                         }
@@ -88,10 +89,10 @@ pub fn start_engine(state: Arc<AppState>, tun_fd: i32) -> Result<(), String> {
                     if st.engine_gen.load(Ordering::SeqCst) == my_gen {
                         if let Err(e) = res {
                             diagnostics::record("ERROR", "tun", format!("TUN loop exited: {e}"));
-                            *st.last_error.write().unwrap() = Some(e);
-                            *st.vpn_state.write().unwrap() = VpnLifecycle::Error;
+                            *st.last_error.write().unwrap_or_else(|e| e.into_inner()) = Some(e);
+                            *st.vpn_state.write().unwrap_or_else(|e| e.into_inner()) = VpnLifecycle::Error;
                         } else {
-                            *st.vpn_state.write().unwrap() = VpnLifecycle::Disconnected;
+                            *st.vpn_state.write().unwrap_or_else(|e| e.into_inner()) = VpnLifecycle::Disconnected;
                         }
                         st.tun_fd.store(-1, Ordering::SeqCst);
                         st.rx_speed.store(0, Ordering::Relaxed);
@@ -107,7 +108,7 @@ pub fn start_engine(state: Arc<AppState>, tun_fd: i32) -> Result<(), String> {
             }
             if state.engine_gen.load(Ordering::SeqCst) == my_gen {
                 state.tun_fd.store(-1, Ordering::SeqCst);
-                *state.vpn_state.write().unwrap() = VpnLifecycle::Error;
+                *state.vpn_state.write().unwrap_or_else(|e| e.into_inner()) = VpnLifecycle::Error;
             }
             return Err(format!("Failed to spawn TUN thread: {e}"));
         }
@@ -116,18 +117,20 @@ pub fn start_engine(state: Arc<AppState>, tun_fd: i32) -> Result<(), String> {
 
     #[cfg(not(unix))]
     {
-        *state.vpn_state.write().unwrap() = VpnLifecycle::Disconnected;
+        *state.vpn_state.write().unwrap_or_else(|e| e.into_inner()) = VpnLifecycle::Disconnected;
         Err("TUN engine is only supported on Android/Unix".to_string())
     }
 }
 
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub fn stop_engine(state: &AppState) {
-    if let Some(tx) = state.shutdown_tx.lock().unwrap().take() {
+    state.engine_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    if let Some(tx) = state.shutdown_tx.lock().unwrap_or_else(|e| e.into_inner()).take() {
         let _ = tx.send(true);
     }
     state.warp.stop();
     state.warp.set_runtime_handle(None);
+    state.warp.set_yt_fallback_gate_active(false);
     state.tun_fd.store(-1, std::sync::atomic::Ordering::SeqCst);
     state.rx_speed.store(0, std::sync::atomic::Ordering::Relaxed);
     state.tx_speed.store(0, std::sync::atomic::Ordering::Relaxed);
@@ -617,17 +620,29 @@ mod unix_tun {
         let mut sockets = SocketSet::new(vec![]);
         let mut tcp_sessions: HashMap<FlowKey, TcpSession> = HashMap::new();
         let mut udp_sessions: HashMap<FlowKey, mpsc::Sender<Vec<u8>>> = HashMap::new();
+        let dns_sem = Arc::new(Semaphore::new(64));
+        let yt_fallback_gate = Arc::new(Mutex::new(YoutubeFallbackGate::new(
+            YT_FALLBACK_MIN_HOLD,
+            YT_FALLBACK_RECOVERY_HOLD,
+            YT_FALLBACK_DOUBLE_ZERO_RX_THRESHOLD,
+        )));
+
+        if *shutdown_rx.borrow() || state.engine_gen.load(Ordering::SeqCst) != my_gen {
+            drop(tun_write_tx);
+            let _ = io_handle.await;
+            return Ok(());
+        }
 
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
         state.connected_at_ms.store(now_ms, Ordering::Relaxed);
-        *state.vpn_state.write().unwrap() = VpnLifecycle::Connected;
+        *state.vpn_state.write().unwrap_or_else(|e| e.into_inner()) = VpnLifecycle::Connected;
         jni_bridge::emit_status_event();
         diagnostics::record("INFO", "tun", format!("TUN engine started (fd={tun_fd})"));
 
-        let net_key = state.network.read().unwrap().network_key.clone();
+        let net_key = state.network.read().unwrap_or_else(|e| e.into_inner()).network_key.clone();
         doh.on_network_changed(&net_key);
         state
             .warp
@@ -658,6 +673,8 @@ mod unix_tun {
                         &mut sockets,
                         &mut tcp_sessions,
                         &mut udp_sessions,
+                        &dns_sem,
+                        &yt_fallback_gate,
                     );
                 }
                 _ = wake_notify.notified() => {}
@@ -681,6 +698,8 @@ mod unix_tun {
                     &mut sockets,
                     &mut tcp_sessions,
                     &mut udp_sessions,
+                    &dns_sem,
+                    &yt_fallback_gate,
                 );
             }
 
@@ -829,6 +848,8 @@ mod unix_tun {
         sockets: &mut SocketSet<'static>,
         tcp_sessions: &mut HashMap<FlowKey, TcpSession>,
         udp_sessions: &mut HashMap<FlowKey, mpsc::Sender<Vec<u8>>>,
+        dns_sem: &Arc<Semaphore>,
+        yt_fallback_gate: &Arc<Mutex<YoutubeFallbackGate>>,
     ) {
         if pkt.len() < 20 {
             return;
@@ -855,12 +876,22 @@ mod unix_tun {
             let payload = &pkt[ihl + 8..];
 
             if dst_port == 53 {
+                let Ok(permit) = dns_sem.clone().try_acquire_owned() else {
+                    diagnostics::record(
+                        "WARN",
+                        "doh",
+                        "UDP/53 concurrency limit reached (64); dropping DNS packet",
+                    );
+                    return;
+                };
                 let doh_clone = doh.clone();
                 let warp_clone = state.warp.clone();
                 let tx = tun_write_tx.clone();
                 let query = payload.to_vec();
                 tokio::spawn(async move {
-                    if let Some(mut resp_dns) = doh_clone.resolve_wire(&query).await {
+                    let _permit = permit;
+                    let resolved = tokio::time::timeout(Duration::from_secs(6), async {
+                        let mut resp_dns = doh_clone.resolve_wire(&query).await?;
                         let is_servfail = resp_dns.len() >= 12 && (resp_dns[3] & 0x0F) == 2;
                         if is_servfail && warp_clone.is_ready() {
                             if let Some(tunnel_resp) =
@@ -878,15 +909,26 @@ mod unix_tun {
                                 resp_dns = tunnel_resp;
                             }
                         }
-                        let resp_pkt =
-                            build_ipv4_udp_packet(dst_ip, 53, src_ip, src_port, &resp_dns);
-                        let _ = tx.send(resp_pkt).await;
+                        Some(resp_dns)
+                    })
+                    .await;
+
+                    match resolved {
+                        Ok(Some(resp_dns)) => {
+                            let resp_pkt =
+                                build_ipv4_udp_packet(dst_ip, 53, src_ip, src_port, &resp_dns);
+                            let _ = tx.send(resp_pkt).await;
+                        }
+                        Err(_) => {
+                            diagnostics::record("WARN", "doh", "UDP/53 DNS task timed out (6s)");
+                        }
+                        Ok(None) => {}
                     }
                 });
                 return;
             }
 
-            if dst_port == 443 && state.active_strategy.read().unwrap().quic_drop {
+            if dst_port == 443 && state.active_strategy.read().unwrap_or_else(|e| e.into_inner()).quic_drop {
                 if let Some(icmp) = build_icmp_port_unreachable(pkt) {
                     enqueue_tun_write(tun_write_tx, device, icmp);
                     diagnostics::record(
@@ -992,7 +1034,7 @@ mod unix_tun {
             }
 
             if is_syn && !tcp_sessions.contains_key(&flow) {
-                let hybrid_cfg = state.hybrid_config.read().unwrap().clone();
+                let hybrid_cfg = state.hybrid_config.read().unwrap_or_else(|e| e.into_inner()).clone();
                 let warp_enabled = state.warp.is_enabled();
                 let cached_domain = doh.lookup_domain(dst_ip);
                 let syn_hybrid =
@@ -1045,10 +1087,24 @@ mod unix_tun {
                         },
                     );
 
-                    let strategy = state.active_strategy.read().unwrap().clone();
+                    let strategy = state.active_strategy.read().unwrap_or_else(|e| e.into_inner()).clone();
                     let wake = wake_notify.clone();
                     let doh_task = doh.clone();
                     let warp_task = state.warp.clone();
+                    let yt_gate_task = yt_fallback_gate.clone();
+                    let current_net_key = state
+                        .network
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .network_key
+                        .clone();
+                    let prefer_local_yt_in_auto = state.warp.is_auto_profile()
+                        && state
+                            .youtube_route_pref
+                            .read()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .as_str()
+                            == "local_dpi";
                     let remote = SocketAddr::V4(SocketAddrV4::new(dst_ip, dst_port));
                     diagnostics::record("INFO", "tun", format!("TCP SYN -> {remote}"));
                     tokio::spawn(async move {
@@ -1096,140 +1152,299 @@ mod unix_tun {
                                 .to_string();
                             let is_media_stream = doh_task.is_googlevideo_ip(dst_ip)
                                 || domain_label.to_ascii_lowercase().contains("googlevideo");
+                            let is_yt_fallback = is_youtube_dpi_fallback_domain(&domain_label)
+                                || is_media_stream;
 
-                            if !warp_task.is_ready() {
-                                let _ = warp_task.wait_until_ready(Duration::from_secs(6)).await;
+                            let mut skip_warp_for_local_dpi = false;
+                            if is_yt_fallback {
+                                let reset_for_net = yt_gate_task
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .sync_network(&current_net_key);
+                                if reset_for_net {
+                                    warp_task.set_yt_fallback_gate_active(false);
+                                }
                             }
-
-                            let mut warp_conn = warp_task
-                                .connect_tcp(dst_ip, dst_port, is_media_stream)
-                                .await;
-                            if let Err(ref first_err) = warp_conn {
-                                if warp::is_retryable_warp_connect_err(first_err) {
-                                    diagnostics::record(
-                                        "INFO",
-                                        "warp",
-                                        format!("WARP {domain_label}:{dst_port} retrying once after rotation ({first_err})"),
-                                    );
-                                    let _ = warp_task
-                                        .wait_until_ready(Duration::from_millis(3500))
-                                        .await;
-                                    warp_conn = warp_task
-                                        .connect_tcp(dst_ip, dst_port, is_media_stream)
-                                        .await;
+                            if is_yt_fallback && prefer_local_yt_in_auto {
+                                warp_task.record_local_dpi_fallback();
+                                skip_warp_for_local_dpi = true;
+                            } else if is_yt_fallback {
+                                let (use_local, transition) = {
+                                    let mut gate = yt_gate_task
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    if gate.is_in_local_dpi() {
+                                        gate.evaluate(Instant::now(), warp_task.is_ready())
+                                    } else {
+                                        (false, YoutubeFallbackTransition::None)
+                                    }
+                                };
+                                log_youtube_fallback_transition(transition, &warp_task);
+                                if use_local {
+                                    warp_task.record_local_dpi_fallback();
+                                    skip_warp_for_local_dpi = true;
                                 }
                             }
 
-                            match warp_conn {
-                                Ok(mut wstream) => {
+                            if !skip_warp_for_local_dpi && !warp_task.is_ready() {
+                                let _ = warp_task.wait_until_ready(Duration::from_secs(6)).await;
+                                if !warp_task.is_ready() && is_yt_fallback {
+                                    let (_, transition) = yt_gate_task
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .evaluate(Instant::now(), false);
+                                    log_youtube_fallback_transition(transition, &warp_task);
+                                    warp_task.record_local_dpi_fallback();
                                     diagnostics::record(
-                                        "INFO",
+                                        "WARN",
                                         "warp",
-                                        format!("WARP -> {domain_label}:{dst_port} ({dst_ip})"),
+                                        format!("WARP {domain_label}:{dst_port} pool unhealthy -> local DPI fallback"),
                                     );
-                                    if let Some(first_payload) = deferred_first_payload.take() {
-                                        if wstream.to_warp_tx.send(first_payload).await.is_err() {
+                                    skip_warp_for_local_dpi = true;
+                                }
+                            }
+
+                            let warp_conn = if skip_warp_for_local_dpi {
+                                None
+                            } else {
+                                let mut conn = warp_task
+                                    .connect_tcp(dst_ip, dst_port, is_media_stream)
+                                    .await;
+                                if let Err(ref first_err) = conn {
+                                    if warp::is_retryable_warp_connect_err(first_err) {
+                                        diagnostics::record(
+                                            "INFO",
+                                            "warp",
+                                            format!("WARP {domain_label}:{dst_port} retrying once after rotation ({first_err})"),
+                                        );
+                                        let _ = warp_task
+                                            .wait_until_ready(Duration::from_millis(3500))
+                                            .await;
+                                        conn = warp_task
+                                            .connect_tcp(dst_ip, dst_port, is_media_stream)
+                                            .await;
+                                    }
+                                }
+                                Some(conn)
+                            };
+
+                            if let Some(warp_conn) = warp_conn {
+                                match warp_conn {
+                                    Ok(mut wstream) => {
+                                        let mut current_worker_id = wstream.worker_id.clone();
+                                        let mut replay = ZeroRxReplayState::new(
+                                            Instant::now(),
+                                            WARP_ZERO_RX_RETRY_WINDOW,
+                                            WARP_REPLAY_BUF_MAX_BYTES,
+                                        );
+                                        diagnostics::record(
+                                            "INFO",
+                                            "warp",
+                                            format!("WARP -> {domain_label}:{dst_port} ({dst_ip})"),
+                                        );
+                                        if let Some(first_payload) = deferred_first_payload.take() {
+                                            replay.record_tx(&first_payload);
+                                            if wstream.to_warp_tx.send(first_payload).await.is_err() {
+                                                let _ = from_up_tx.send(UpstreamMsg::AbortRst).await;
+                                                wake.notify_one();
+                                                return;
+                                            }
+                                            wstream.wake.notify_one();
+                                        }
+
+                                        let mut logged_rx = false;
+                                        let mut stream_rx_bytes: u64 = 0;
+                                        let mut client_half_closed = false;
+                                        let mut clean_eof = false;
+                                        let mut client_closed = false;
+                                        let mut fall_back_to_local_dpi = false;
+                                        loop {
+                                            tokio::select! {
+                                                _ = from_up_tx.closed() => {
+                                                    client_closed = true;
+                                                    break;
+                                                }
+                                                maybe_out = to_up_rx.recv(), if !client_half_closed => {
+                                                    match maybe_out {
+                                                        Some(data) => {
+                                                            replay.record_tx(&data);
+                                                            if wstream.to_warp_tx.send(data).await.is_err() {
+                                                                break;
+                                                            }
+                                                            wstream.wake.notify_one();
+                                                        }
+                                                        None => {
+                                                            client_half_closed = true;
+                                                            let (dummy_tx, _) = mpsc::channel(1);
+                                                            let _ = std::mem::replace(&mut wstream.to_warp_tx, dummy_tx);
+                                                            wstream.wake.notify_one();
+                                                        }
+                                                    }
+                                                }
+                                                maybe_in = wstream.from_warp_rx.recv() => {
+                                                    match maybe_in {
+                                                        Some(WarpStreamMsg::Data(chunk)) => {
+                                                            stream_rx_bytes += chunk.len() as u64;
+                                                            replay.on_rx();
+                                                            if !logged_rx {
+                                                                logged_rx = true;
+                                                                if is_yt_fallback {
+                                                                    yt_gate_task
+                                                                        .lock()
+                                                                        .unwrap_or_else(|e| e.into_inner())
+                                                                        .record_warp_rx_success();
+                                                                }
+                                                                diagnostics::record(
+                                                                    "INFO",
+                                                                    "warp",
+                                                                    format!("WARP {domain_label}:{dst_port} replied {}B", chunk.len()),
+                                                                );
+                                                            }
+                                                            if from_up_tx.send(UpstreamMsg::Data(chunk)).await.is_err() {
+                                                                return;
+                                                            }
+                                                            wake.notify_one();
+                                                        }
+                                                        Some(WarpStreamMsg::Reset) => {
+                                                            if stream_rx_bytes == 0 {
+                                                                if let Some(replay_bytes) = replay.try_take_retry(Instant::now()) {
+                                                                    let exclude = if current_worker_id.is_empty() {
+                                                                        None
+                                                                    } else {
+                                                                        Some(current_worker_id.as_str())
+                                                                    };
+                                                                    match warp_task
+                                                                        .connect_tcp_excluding(
+                                                                            dst_ip,
+                                                                            dst_port,
+                                                                            is_media_stream,
+                                                                            exclude,
+                                                                        )
+                                                                        .await
+                                                                    {
+                                                                        Ok(mut retry_stream) => {
+                                                                            let next_worker = retry_stream.worker_id.clone();
+                                                                            diagnostics::record(
+                                                                                "INFO",
+                                                                                "warp",
+                                                                                format!(
+                                                                                    "WARP {domain_label}:{dst_port} zero-RX reset on {current_worker_id} -> retrying once on {next_worker} (replay={}B)",
+                                                                                    replay_bytes.len()
+                                                                                ),
+                                                                            );
+                                                                            let send_ok = if replay_bytes.is_empty() {
+                                                                                true
+                                                                            } else {
+                                                                                retry_stream.to_warp_tx.send(replay_bytes).await.is_ok()
+                                                                            };
+                                                                            if send_ok {
+                                                                                if client_half_closed {
+                                                                                    let (dummy_tx, _) = mpsc::channel(1);
+                                                                                    let _ = std::mem::replace(&mut retry_stream.to_warp_tx, dummy_tx);
+                                                                                }
+                                                                                retry_stream.wake.notify_one();
+                                                                                wstream = retry_stream;
+                                                                                current_worker_id = next_worker;
+                                                                                continue;
+                                                                            }
+                                                                            diagnostics::record(
+                                                                                "WARN",
+                                                                                "warp",
+                                                                                format!("WARP {domain_label}:{dst_port} replay write failed on {next_worker}"),
+                                                                            );
+                                                                        }
+                                                                        Err(retry_err) => {
+                                                                            diagnostics::record(
+                                                                                "WARN",
+                                                                                "warp",
+                                                                                format!("WARP {domain_label}:{dst_port} reset after rx=0B on {current_worker_id}; retry failed ({retry_err})"),
+                                                                            );
+                                                                        }
+                                                                    }
+                                                                }
+
+                                                                if is_yt_fallback {
+                                                                    if let Some(fallback_payload) = replay.take_fallback_payload() {
+                                                                        let transition = yt_gate_task
+                                                                            .lock()
+                                                                            .unwrap_or_else(|e| e.into_inner())
+                                                                            .record_double_zero_rx(Instant::now());
+                                                                        log_youtube_fallback_transition(transition, &warp_task);
+                                                                        warp_task.record_local_dpi_fallback();
+                                                                        diagnostics::record(
+                                                                            "WARN",
+                                                                            "warp",
+                                                                            format!(
+                                                                                "WARP {domain_label}:{dst_port} double/unrecoverable rx=0B -> local DPI fallback (replay={}B)",
+                                                                                fallback_payload.len()
+                                                                            ),
+                                                                        );
+                                                                        if !fallback_payload.is_empty() {
+                                                                            deferred_first_payload = Some(fallback_payload);
+                                                                        }
+                                                                        fall_back_to_local_dpi = true;
+                                                                        break;
+                                                                    }
+                                                                }
+                                                            }
+                                                            diagnostics::record(
+                                                                "WARN",
+                                                                "warp",
+                                                                format!("WARP {domain_label}:{dst_port} reset after rx={stream_rx_bytes}B -> TCP RST"),
+                                                            );
+                                                            let _ = from_up_tx.send(UpstreamMsg::AbortRst).await;
+                                                            wake.notify_one();
+                                                            return;
+                                                        }
+                                                        Some(WarpStreamMsg::Eof) => {
+                                                            clean_eof = true;
+                                                            break;
+                                                        }
+                                                        None => {
+                                                            break;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if fall_back_to_local_dpi {
+                                            // Fall through into local DPI-split path with restored deferred_first_payload
+                                        } else {
+                                            if client_closed {
+                                                return;
+                                            }
+                                            if clean_eof {
+                                                let _ = from_up_tx.send(UpstreamMsg::Eof).await;
+                                            } else {
+                                                let _ = from_up_tx.send(UpstreamMsg::AbortRst).await;
+                                            }
+                                            wake.notify_one();
+                                            return;
+                                        }
+                                    }
+                                    Err(err) => {
+                                        if is_yt_fallback {
+                                            let (_, transition) = yt_gate_task
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner())
+                                                .evaluate(Instant::now(), warp_task.is_ready());
+                                            log_youtube_fallback_transition(transition, &warp_task);
+                                            warp_task.record_local_dpi_fallback();
+                                            diagnostics::record(
+                                                "WARN",
+                                                "warp",
+                                                format!("WARP {domain_label}:{dst_port} failed ({err}) -> local DPI fallback"),
+                                            );
+                                        } else {
+                                            diagnostics::record(
+                                                "WARN",
+                                                "warp",
+                                                format!("WARP {domain_label}:{dst_port} failed ({err}) -> TCP RST (no local DPI fallback)"),
+                                            );
                                             let _ = from_up_tx.send(UpstreamMsg::AbortRst).await;
                                             wake.notify_one();
                                             return;
                                         }
-                                        wstream.wake.notify_one();
-                                    }
-
-                                    let mut logged_rx = false;
-                                    let mut stream_rx_bytes: u64 = 0;
-                                    let mut client_half_closed = false;
-                                    let mut clean_eof = false;
-                                    let mut client_closed = false;
-                                    loop {
-                                        tokio::select! {
-                                            _ = from_up_tx.closed() => {
-                                                client_closed = true;
-                                                break;
-                                            }
-                                            maybe_out = to_up_rx.recv(), if !client_half_closed => {
-                                                match maybe_out {
-                                                    Some(data) => {
-                                                        if wstream.to_warp_tx.send(data).await.is_err() {
-                                                            break;
-                                                        }
-                                                        wstream.wake.notify_one();
-                                                    }
-                                                    None => {
-                                                        client_half_closed = true;
-                                                        let (dummy_tx, _) = mpsc::channel(1);
-                                                        let _ = std::mem::replace(&mut wstream.to_warp_tx, dummy_tx);
-                                                        wstream.wake.notify_one();
-                                                    }
-                                                }
-                                            }
-                                            maybe_in = wstream.from_warp_rx.recv() => {
-                                                match maybe_in {
-                                                    Some(WarpStreamMsg::Data(chunk)) => {
-                                                        stream_rx_bytes += chunk.len() as u64;
-                                                        if !logged_rx {
-                                                            logged_rx = true;
-                                                            diagnostics::record(
-                                                                "INFO",
-                                                                "warp",
-                                                                format!("WARP {domain_label}:{dst_port} replied {}B", chunk.len()),
-                                                            );
-                                                        }
-                                                        if from_up_tx.send(UpstreamMsg::Data(chunk)).await.is_err() {
-                                                            return;
-                                                        }
-                                                        wake.notify_one();
-                                                    }
-                                                    Some(WarpStreamMsg::Reset) => {
-                                                        diagnostics::record(
-                                                            "WARN",
-                                                            "warp",
-                                                            format!("WARP {domain_label}:{dst_port} reset after rx={stream_rx_bytes}B -> TCP RST"),
-                                                        );
-                                                        let _ = from_up_tx.send(UpstreamMsg::AbortRst).await;
-                                                        wake.notify_one();
-                                                        return;
-                                                    }
-                                                    Some(WarpStreamMsg::Eof) => {
-                                                        clean_eof = true;
-                                                        break;
-                                                    }
-                                                    None => {
-                                                        break;
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                    if client_closed {
-                                        return;
-                                    }
-                                    if clean_eof {
-                                        let _ = from_up_tx.send(UpstreamMsg::Eof).await;
-                                    } else {
-                                        let _ = from_up_tx.send(UpstreamMsg::AbortRst).await;
-                                    }
-                                    wake.notify_one();
-                                    return;
-                                }
-                                Err(err) => {
-                                    // Static preview CDNs (i.ytimg.com / yt3.ggpht.com) can fall back to local DPI-split
-                                    // during brief WARP rotations so thumbnails still load; video/API stay strictly on WARP.
-                                    if is_youtube_static_preview_domain(&domain_label) {
-                                        diagnostics::record(
-                                            "WARN",
-                                            "warp",
-                                            format!("WARP {domain_label}:{dst_port} failed ({err}) -> local DPI fallback for preview CDN"),
-                                        );
-                                    } else {
-                                        diagnostics::record(
-                                            "WARN",
-                                            "warp",
-                                            format!("WARP {domain_label}:{dst_port} failed ({err}) -> TCP RST (no local DPI fallback)"),
-                                        );
-                                        let _ = from_up_tx.send(UpstreamMsg::AbortRst).await;
-                                        wake.notify_one();
-                                        return;
                                     }
                                 }
                             }
@@ -1587,6 +1802,253 @@ mod unix_tun {
 }
 
 #[cfg_attr(not(unix), allow(dead_code))]
+const WARP_ZERO_RX_RETRY_WINDOW: Duration = Duration::from_secs(7);
+#[cfg_attr(not(unix), allow(dead_code))]
+const WARP_REPLAY_BUF_MAX_BYTES: usize = 32 * 1024;
+
+/// Bounded start-of-stream replay buffer and single-retry guard for WARP streams
+/// that receive a `Reset` with `rx=0B` within `WARP_ZERO_RX_RETRY_WINDOW`.
+#[cfg_attr(not(unix), allow(dead_code))]
+#[derive(Debug)]
+struct ZeroRxReplayState {
+    started_at: Instant,
+    window: Duration,
+    max_bytes: usize,
+    buf: Vec<u8>,
+    overflowed: bool,
+    rx_received: bool,
+    retried: bool,
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+impl ZeroRxReplayState {
+    fn new(now: Instant, window: Duration, max_bytes: usize) -> Self {
+        Self {
+            started_at: now,
+            window,
+            max_bytes,
+            buf: Vec::new(),
+            overflowed: false,
+            rx_received: false,
+            retried: false,
+        }
+    }
+
+    fn record_tx(&mut self, chunk: &[u8]) {
+        if self.rx_received || self.overflowed {
+            return;
+        }
+        if self.buf.len().saturating_add(chunk.len()) > self.max_bytes {
+            self.overflowed = true;
+            self.buf.clear();
+            self.buf.shrink_to_fit();
+            return;
+        }
+        self.buf.extend_from_slice(chunk);
+    }
+
+    fn on_rx(&mut self) {
+        if !self.rx_received {
+            self.rx_received = true;
+            self.buf.clear();
+            self.buf.shrink_to_fit();
+        }
+    }
+
+    fn try_take_retry(&mut self, now: Instant) -> Option<Vec<u8>> {
+        if self.retried || self.rx_received || self.overflowed {
+            return None;
+        }
+        if now.saturating_duration_since(self.started_at) > self.window {
+            return None;
+        }
+        self.retried = true;
+        Some(self.buf.clone())
+    }
+
+    /// Consumes and frees the replay buffer for a seamless local DPI fallback
+    /// after an unrecoverable/double `rx=0B` reset.
+    fn take_fallback_payload(&mut self) -> Option<Vec<u8>> {
+        if self.rx_received || self.overflowed {
+            return None;
+        }
+        Some(std::mem::take(&mut self.buf))
+    }
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+const YT_FALLBACK_MIN_HOLD: Duration = Duration::from_secs(30);
+#[cfg_attr(not(unix), allow(dead_code))]
+const YT_FALLBACK_RECOVERY_HOLD: Duration = Duration::from_secs(25);
+#[cfg_attr(not(unix), allow(dead_code))]
+const YT_FALLBACK_DOUBLE_ZERO_RX_THRESHOLD: u32 = 2;
+
+#[cfg_attr(not(unix), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum YoutubeFallbackTransition {
+    None,
+    EnteredLocalDpi(&'static str),
+    RecoveredToWarp,
+}
+
+/// Hysteresis gate for temporarily routing YouTube domains via local DPI fragmentation
+/// when the WARP pool is unhealthy or repeatedly hits double `rx=0B` resets.
+#[cfg_attr(not(unix), allow(dead_code))]
+#[derive(Debug)]
+struct YoutubeFallbackGate {
+    min_hold: Duration,
+    recovery_hold: Duration,
+    double_zero_rx_threshold: u32,
+    network_key: String,
+    in_local_dpi: bool,
+    entered_at: Option<Instant>,
+    healthy_since: Option<Instant>,
+    consecutive_double_zero_rx: u32,
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+impl YoutubeFallbackGate {
+    fn new(min_hold: Duration, recovery_hold: Duration, double_zero_rx_threshold: u32) -> Self {
+        Self {
+            min_hold,
+            recovery_hold,
+            double_zero_rx_threshold: double_zero_rx_threshold.max(1),
+            network_key: String::new(),
+            in_local_dpi: false,
+            entered_at: None,
+            healthy_since: None,
+            consecutive_double_zero_rx: 0,
+        }
+    }
+
+    /// Resets gate state immediately when switching networks (e.g. Wi-Fi <-> cellular)
+    /// so a fallback triggered on one ISP does not bleed into another network.
+    fn sync_network(&mut self, network_key: &str) -> bool {
+        if self.network_key.is_empty() {
+            self.network_key = network_key.to_string();
+            return false;
+        }
+        if self.network_key != network_key {
+            self.network_key = network_key.to_string();
+            let was_active = self.in_local_dpi;
+            self.in_local_dpi = false;
+            self.entered_at = None;
+            self.healthy_since = None;
+            self.consecutive_double_zero_rx = 0;
+            return was_active;
+        }
+        false
+    }
+
+    fn is_in_local_dpi(&self) -> bool {
+        self.in_local_dpi
+    }
+
+    fn evaluate(
+        &mut self,
+        now: Instant,
+        warp_pool_healthy: bool,
+    ) -> (bool, YoutubeFallbackTransition) {
+        if !self.in_local_dpi {
+            if !warp_pool_healthy {
+                self.in_local_dpi = true;
+                self.entered_at = Some(now);
+                self.healthy_since = None;
+                self.consecutive_double_zero_rx = 0;
+                return (
+                    true,
+                    YoutubeFallbackTransition::EnteredLocalDpi("warp_pool_unhealthy"),
+                );
+            }
+            return (false, YoutubeFallbackTransition::None);
+        }
+
+        if !warp_pool_healthy {
+            self.healthy_since = None;
+            return (true, YoutubeFallbackTransition::None);
+        }
+
+        let healthy_since = *self.healthy_since.get_or_insert(now);
+        let held_enough = self
+            .entered_at
+            .is_some_and(|t| now.saturating_duration_since(t) >= self.min_hold);
+        let recovered_enough = now.saturating_duration_since(healthy_since) >= self.recovery_hold;
+        if held_enough && recovered_enough {
+            self.in_local_dpi = false;
+            self.entered_at = None;
+            self.healthy_since = None;
+            self.consecutive_double_zero_rx = 0;
+            return (false, YoutubeFallbackTransition::RecoveredToWarp);
+        }
+        (true, YoutubeFallbackTransition::None)
+    }
+
+    fn record_double_zero_rx(&mut self, now: Instant) -> YoutubeFallbackTransition {
+        self.consecutive_double_zero_rx = self.consecutive_double_zero_rx.saturating_add(1);
+        if !self.in_local_dpi && self.consecutive_double_zero_rx >= self.double_zero_rx_threshold {
+            self.in_local_dpi = true;
+            self.entered_at = Some(now);
+            self.healthy_since = None;
+            self.consecutive_double_zero_rx = 0;
+            return YoutubeFallbackTransition::EnteredLocalDpi("double_zero_rx");
+        }
+        if self.in_local_dpi {
+            self.healthy_since = None;
+        }
+        YoutubeFallbackTransition::None
+    }
+
+    fn record_warp_rx_success(&mut self) {
+        self.consecutive_double_zero_rx = 0;
+    }
+}
+
+#[cfg(unix)]
+fn log_youtube_fallback_transition(
+    transition: YoutubeFallbackTransition,
+    warp: &crate::warp::WarpManager,
+) {
+    match transition {
+        YoutubeFallbackTransition::None => {}
+        YoutubeFallbackTransition::EnteredLocalDpi(reason) => {
+            warp.set_yt_fallback_gate_active(true);
+            diagnostics::record(
+                "WARN",
+                "warp",
+                format!("YouTube routing switched: WARP -> local DPI fallback (reason={reason})"),
+            );
+        }
+        YoutubeFallbackTransition::RecoveredToWarp => {
+            warp.set_yt_fallback_gate_active(false);
+            diagnostics::record(
+                "INFO",
+                "warp",
+                "YouTube routing recovered: local DPI fallback -> WARP (pool healthy)",
+            );
+        }
+    }
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+fn matches_domain_or_subdomain(domain_lower: &str, root: &str) -> bool {
+    domain_lower == root
+        || (domain_lower.len() > root.len()
+            && domain_lower.ends_with(root)
+            && domain_lower.as_bytes()[domain_lower.len() - root.len() - 1] == b'.')
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) fn is_youtube_dpi_fallback_domain(domain: &str) -> bool {
+    let d = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    matches_domain_or_subdomain(&d, "googlevideo.com")
+        || matches_domain_or_subdomain(&d, "ytimg.com")
+        || matches_domain_or_subdomain(&d, "ggpht.com")
+        || matches_domain_or_subdomain(&d, "s.youtube.com")
+        || matches_domain_or_subdomain(&d, "youtube.com")
+        || matches_domain_or_subdomain(&d, "googleapis.com")
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) fn is_youtube_static_preview_domain(domain: &str) -> bool {
     let d = domain.trim().trim_end_matches('.').to_ascii_lowercase();
     d == "ytimg.com"
@@ -1607,5 +2069,148 @@ mod tests {
         assert!(!is_youtube_static_preview_domain("youtubei.googleapis.com"));
         assert!(!is_youtube_static_preview_domain("www.youtube.com"));
         assert!(!is_youtube_static_preview_domain("rr1---sn-abc.googlevideo.com"));
+    }
+
+    #[test]
+    fn test_zero_rx_replay_allows_single_retry_within_window() {
+        let t0 = Instant::now();
+        let mut st = ZeroRxReplayState::new(t0, WARP_ZERO_RX_RETRY_WINDOW, WARP_REPLAY_BUF_MAX_BYTES);
+        st.record_tx(b"ClientHello-part1-");
+        st.record_tx(b"part2");
+
+        // 1st retry within 7s window returns full buffered payload
+        let replay = st
+            .try_take_retry(t0 + Duration::from_secs(5))
+            .expect("first zero-RX reset inside window must retry");
+        assert_eq!(replay, b"ClientHello-part1-part2");
+
+        // 2nd retry is strictly forbidden (max 1 retry per stream)
+        assert!(st.try_take_retry(t0 + Duration::from_secs(6)).is_none());
+    }
+
+    #[test]
+    fn test_zero_rx_replay_denied_after_window_overflow_or_first_rx() {
+        let t0 = Instant::now();
+
+        // Case 1: outside short window (> 7s)
+        let mut late = ZeroRxReplayState::new(t0, WARP_ZERO_RX_RETRY_WINDOW, 1024);
+        late.record_tx(b"ClientHello");
+        assert!(late.try_take_retry(t0 + Duration::from_secs(8)).is_none());
+
+        // Case 2: outbound payload exceeds buffer cap -> cleared and retry denied
+        let mut big = ZeroRxReplayState::new(t0, WARP_ZERO_RX_RETRY_WINDOW, 16);
+        big.record_tx(&[0xAA; 10]);
+        big.record_tx(&[0xBB; 10]);
+        assert!(big.buf.is_empty());
+        assert!(big.try_take_retry(t0 + Duration::from_secs(1)).is_none());
+
+        // Case 3: first RX byte arrives -> buffer immediately freed and retry denied
+        let mut got_rx = ZeroRxReplayState::new(t0, WARP_ZERO_RX_RETRY_WINDOW, 1024);
+        got_rx.record_tx(b"ClientHello");
+        got_rx.on_rx();
+        assert!(got_rx.buf.is_empty());
+        assert_eq!(got_rx.buf.capacity(), 0);
+        assert!(got_rx.try_take_retry(t0 + Duration::from_secs(1)).is_none());
+        assert!(got_rx.take_fallback_payload().is_none());
+    }
+
+    #[test]
+    fn test_zero_rx_replay_keeps_buffer_for_local_dpi_fallback_after_double_reset() {
+        let t0 = Instant::now();
+        let mut st = ZeroRxReplayState::new(t0, WARP_ZERO_RX_RETRY_WINDOW, WARP_REPLAY_BUF_MAX_BYTES);
+        st.record_tx(b"TLS-ClientHello-YT");
+
+        // First rx=0B reset -> retries once on another worker
+        let retry = st
+            .try_take_retry(t0 + Duration::from_secs(2))
+            .expect("1st retry allowed");
+        assert_eq!(retry, b"TLS-ClientHello-YT");
+
+        // Second rx=0B reset -> no 2nd WARP retry, but replay buffer is still available for local DPI fallback
+        assert!(st.try_take_retry(t0 + Duration::from_secs(4)).is_none());
+        let fallback = st
+            .take_fallback_payload()
+            .expect("replay payload preserved for local DPI fallback");
+        assert_eq!(fallback, b"TLS-ClientHello-YT");
+        assert!(st.buf.is_empty());
+    }
+
+    #[test]
+    fn test_youtube_dpi_fallback_domain_scope() {
+        assert!(is_youtube_dpi_fallback_domain("rr3---sn-aj5goc-5j.googlevideo.com"));
+        assert!(is_youtube_dpi_fallback_domain("googlevideo.com"));
+        assert!(is_youtube_dpi_fallback_domain("i.ytimg.com"));
+        assert!(is_youtube_dpi_fallback_domain("yt3.ggpht.com"));
+        assert!(is_youtube_dpi_fallback_domain("s.youtube.com"));
+        assert!(is_youtube_dpi_fallback_domain("www.youtube.com."));
+        assert!(is_youtube_dpi_fallback_domain("youtubei.googleapis.com"));
+
+        // Must NOT match lookalike or unrelated domains (Discord / Telegram)
+        assert!(!is_youtube_dpi_fallback_domain("notyoutube.com"));
+        assert!(!is_youtube_dpi_fallback_domain("evilgoogleapis.com"));
+        assert!(!is_youtube_dpi_fallback_domain("discord.com"));
+        assert!(!is_youtube_dpi_fallback_domain("gateway.discord.gg"));
+        assert!(!is_youtube_dpi_fallback_domain("web.telegram.org"));
+    }
+
+    #[test]
+    fn test_youtube_fallback_gate_hysteresis_and_no_flapping() {
+        let t0 = Instant::now();
+        let mut gate = YoutubeFallbackGate::new(
+            Duration::from_secs(30),
+            Duration::from_secs(25),
+            2,
+        );
+
+        // Healthy initially -> stays on WARP
+        assert_eq!(gate.evaluate(t0, true), (false, YoutubeFallbackTransition::None));
+
+        // 1st double zero-RX does not flip globally; 2nd consecutive enters local DPI
+        assert_eq!(
+            gate.record_double_zero_rx(t0 + Duration::from_secs(1)),
+            YoutubeFallbackTransition::None
+        );
+        assert_eq!(
+            gate.record_double_zero_rx(t0 + Duration::from_secs(2)),
+            YoutubeFallbackTransition::EnteredLocalDpi("double_zero_rx")
+        );
+        assert!(gate.is_in_local_dpi());
+
+        // Pool becomes healthy at t=10s, then blinks unhealthy at t=25s -> healthy_since resets (no flapping)
+        assert_eq!(
+            gate.evaluate(t0 + Duration::from_secs(10), true),
+            (true, YoutubeFallbackTransition::None)
+        );
+        assert_eq!(
+            gate.evaluate(t0 + Duration::from_secs(25), false),
+            (true, YoutubeFallbackTransition::None)
+        );
+
+        // Pool stabilizes at t=30s -> at t=50s (20s healthy < 25s recovery_hold) still held
+        assert_eq!(
+            gate.evaluate(t0 + Duration::from_secs(30), true),
+            (true, YoutubeFallbackTransition::None)
+        );
+        assert_eq!(
+            gate.evaluate(t0 + Duration::from_secs(50), true),
+            (true, YoutubeFallbackTransition::None)
+        );
+
+        // At t=55s (53s >= 30s min_hold AND 25s >= 25s recovery_hold) -> cleanly returns to WARP
+        assert_eq!(
+            gate.evaluate(t0 + Duration::from_secs(55), true),
+            (false, YoutubeFallbackTransition::RecoveredToWarp)
+        );
+        assert!(!gate.is_in_local_dpi());
+
+        // Switching networks (Wi-Fi -> cellular) resets active fallback immediately
+        assert!(!gate.sync_network("wifi_rtk"));
+        assert_eq!(
+            gate.evaluate(t0 + Duration::from_secs(60), false),
+            (true, YoutubeFallbackTransition::EnteredLocalDpi("warp_pool_unhealthy"))
+        );
+        assert!(gate.is_in_local_dpi());
+        assert!(gate.sync_network("cell_mts"));
+        assert!(!gate.is_in_local_dpi());
     }
 }

@@ -12,6 +12,7 @@ local.properties
 # Logs & diagnostics
 *.log
 *.txt
+telegrampost/
 
 # Rust / Cargo build outputs
 target/

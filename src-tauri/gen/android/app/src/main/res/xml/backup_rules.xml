@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<full-backup-content>
+    <exclude domain="file" path="starkbypass.db" />
+    <exclude domain="file" path="starkbypass.db-wal" />
+    <exclude domain="file" path="starkbypass.db-shm" />
+    <exclude domain="database" path="." />
+</full-backup-content>

@@ -180,8 +180,8 @@ function renderAppListOnly(container) {
             <div class="list-row">
               <div class="row-left">
                 ${
-                  a.iconBase64
-                    ? `<img class="app-icon-img" src="${a.iconBase64}" alt="" loading="lazy" />`
+                  isSafeDataImage(a.iconBase64)
+                    ? `<img class="app-icon-img" src="${escapeAttr(a.iconBase64)}" alt="" loading="lazy" />`
                     : `<span class="icon-badge bg-gray">${icons.appFallback}</span>`
                 }
                 <div class="row-text">
@@ -204,12 +204,20 @@ function renderAppListOnly(container) {
           .join('');
 }
 
+function isSafeDataImage(value) {
+  return (
+    typeof value === 'string' &&
+    /^data:image\/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$/.test(value)
+  );
+}
+
 function escapeHtml(text) {
   return String(text ?? '')
     .replaceAll('&', '&amp;')
     .replaceAll('<', '&lt;')
     .replaceAll('>', '&gt;')
-    .replaceAll('"', '&quot;');
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#39;');
 }
 
 function escapeAttr(text) {

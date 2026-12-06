@@ -42,8 +42,18 @@ impl Database {
         Ok(db)
     }
 
+    pub fn open_in_memory() -> Result<Self, rusqlite::Error> {
+        let conn = Connection::open_in_memory()?;
+        let db = Self {
+            conn: Mutex::new(conn),
+        };
+        db.init_schema()?;
+        db.seed_defaults()?;
+        Ok(db)
+    }
+
     fn init_schema(&self) -> Result<(), rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute_batch(
             r#"
             PRAGMA journal_mode = WAL;
@@ -70,6 +80,7 @@ impl Database {
                 network_type TEXT NOT NULL,
                 strategy_id TEXT NOT NULL,
                 last_tuned_at INTEGER NOT NULL,
+                youtube_route TEXT NOT NULL DEFAULT 'warp',
                 FOREIGN KEY (strategy_id) REFERENCES strategies(id)
             );
 
@@ -104,6 +115,10 @@ impl Database {
         )?;
         let _ = conn.execute(
             "ALTER TABLE strategies ADD COLUMN frag_delay_ms INTEGER NOT NULL DEFAULT 3",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE network_profiles ADD COLUMN youtube_route TEXT NOT NULL DEFAULT 'warp'",
             [],
         );
         Ok(())
@@ -205,7 +220,7 @@ impl Database {
             },
         ];
 
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         for s in presets {
             conn.execute(
                 r#"
@@ -293,7 +308,7 @@ impl Database {
     }
 
     pub fn get_setting(&self, key: &str) -> Result<Option<String>, rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.query_row(
             "SELECT value FROM settings WHERE key = ?1",
             params![key],
@@ -303,7 +318,7 @@ impl Database {
     }
 
     pub fn set_setting(&self, key: &str, value: &str) -> Result<(), rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute(
             "INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             params![key, value],
@@ -312,7 +327,7 @@ impl Database {
     }
 
     pub fn list_strategies(&self) -> Result<Vec<DpiStrategy>, rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = conn.prepare(
             "SELECT id, name, is_preset, split_mode, fragment_size, disorder, fake_ttl, fake_repeats, frag_delay_ms, quic_drop, http_host_mod FROM strategies ORDER BY is_preset DESC, created_at ASC",
         )?;
@@ -325,7 +340,7 @@ impl Database {
     }
 
     pub fn get_strategy(&self, id: &str) -> Result<Option<DpiStrategy>, rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.query_row(
             "SELECT id, name, is_preset, split_mode, fragment_size, disorder, fake_ttl, fake_repeats, frag_delay_ms, quic_drop, http_host_mod FROM strategies WHERE id = ?1",
             params![id],
@@ -335,7 +350,7 @@ impl Database {
     }
 
     pub fn save_strategy(&self, s: &DpiStrategy) -> Result<(), rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute(
             r#"
             INSERT INTO strategies
@@ -371,7 +386,7 @@ impl Database {
     }
 
     pub fn set_strategy_quic_drop(&self, id: &str, quic_drop: bool) -> Result<(), rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute(
             "UPDATE strategies SET quic_drop = ?1 WHERE id = ?2",
             params![quic_drop as i32, id],
@@ -391,7 +406,7 @@ impl Database {
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub fn get_network_strategy(&self, network_key: &str) -> Result<Option<DpiStrategy>, rusqlite::Error> {
         let strat_id: Option<String> = {
-            let conn = self.conn.lock().unwrap();
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
             conn.query_row(
                 "SELECT strategy_id FROM network_profiles WHERE network_key = ?1",
                 params![network_key],
@@ -411,7 +426,7 @@ impl Database {
         net: &NetworkContext,
         strategy_id: &str,
     ) -> Result<(), rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute(
             r#"
             INSERT INTO network_profiles (network_key, display_name, network_type, strategy_id, last_tuned_at)
@@ -433,8 +448,56 @@ impl Database {
         Ok(())
     }
 
+    pub fn get_network_youtube_route(
+        &self,
+        network_key: &str,
+    ) -> Result<Option<String>, rusqlite::Error> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.query_row(
+            "SELECT youtube_route FROM network_profiles WHERE network_key = ?1",
+            params![network_key],
+            |r| r.get(0),
+        )
+        .optional()
+    }
+
+    pub fn set_network_youtube_route(
+        &self,
+        net: &NetworkContext,
+        strategy_id: &str,
+        youtube_route: &str,
+    ) -> Result<(), rusqlite::Error> {
+        let norm = if youtube_route == "local_dpi" {
+            "local_dpi"
+        } else {
+            "warp"
+        };
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            r#"
+            INSERT INTO network_profiles (network_key, display_name, network_type, strategy_id, last_tuned_at, youtube_route)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            ON CONFLICT(network_key) DO UPDATE SET
+                display_name = excluded.display_name,
+                network_type = excluded.network_type,
+                strategy_id = excluded.strategy_id,
+                last_tuned_at = excluded.last_tuned_at,
+                youtube_route = excluded.youtube_route
+            "#,
+            params![
+                net.network_key,
+                net.display_name,
+                net.network_type,
+                strategy_id,
+                now_secs() as i64,
+                norm,
+            ],
+        )?;
+        Ok(())
+    }
+
     pub fn list_app_rules(&self, rule_type: Option<&str>) -> Result<Vec<AppRule>, rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::new();
         if let Some(rt) = rule_type {
             let mut stmt = conn.prepare(
@@ -475,7 +538,7 @@ impl Database {
         rule_type: &str,
         enabled: bool,
     ) -> Result<(), rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         if enabled {
             conn.execute(
                 r#"
@@ -498,13 +561,13 @@ impl Database {
     }
 
     pub fn clear_app_rules(&self, rule_type: &str) -> Result<(), rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute("DELETE FROM app_rules WHERE rule_type = ?1", params![rule_type])?;
         Ok(())
     }
 
     pub fn replace_app_rules(&self, rule_type: &str, rules: &[(String, String)]) -> Result<(), rusqlite::Error> {
-        let mut conn = self.conn.lock().unwrap();
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let tx = conn.transaction()?;
         tx.execute("DELETE FROM app_rules WHERE rule_type = ?1", params![rule_type])?;
         let now = now_secs() as i64;
@@ -523,7 +586,7 @@ impl Database {
         network_key: &str,
         probe: &ServiceProbeRecord,
     ) -> Result<(), rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute(
             "INSERT INTO service_probes (network_key, service_name, strategy_id, latency_ms, ok, checked_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![

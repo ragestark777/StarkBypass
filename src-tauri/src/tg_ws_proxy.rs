@@ -1,9 +1,8 @@
 use aes::cipher::{KeyIvInit, StreamCipher};
 use base64::Engine;
 use rand::RngCore;
-use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
+use rustls::pki_types::ServerName;
+use rustls::ClientConfig;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -130,65 +129,24 @@ pub fn build_tg_proxy_link(port: u16, secret: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// TLS Config (NoVerify + 100-session resumption cache for DC IPs / fronting)
+// TLS Config (SoftChainCertVerifier + 100-session resumption cache for DC IPs / fronting)
 // ---------------------------------------------------------------------------
 
-#[derive(Debug)]
-struct NoVerify;
-
-impl ServerCertVerifier for NoVerify {
-    fn verify_server_cert(
-        &self,
-        _end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
-        _server_name: &ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: UnixTime,
-    ) -> Result<ServerCertVerified, rustls::Error> {
-        Ok(ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        vec![
-            SignatureScheme::RSA_PKCS1_SHA256,
-            SignatureScheme::RSA_PKCS1_SHA384,
-            SignatureScheme::RSA_PKCS1_SHA512,
-            SignatureScheme::ECDSA_NISTP256_SHA256,
-            SignatureScheme::ECDSA_NISTP384_SHA384,
-            SignatureScheme::ECDSA_NISTP521_SHA512,
-            SignatureScheme::RSA_PSS_SHA256,
-            SignatureScheme::RSA_PSS_SHA384,
-            SignatureScheme::RSA_PSS_SHA512,
-            SignatureScheme::ED25519,
-        ]
-    }
-}
+/// Optional SPKI SHA-256 pins (lowercase 64-char hex) for Telegram WS / CF proxy endpoints.
+/// Left empty by default (chain verification + TOFU in soft mode); obtain manually if needed.
+const TG_WS_PINNED_SPKI_SHA256: &[&str] = &[];
 
 fn ws_tls_config() -> Arc<ClientConfig> {
     static CFG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
     CFG.get_or_init(|| {
         let _ = rustls::crypto::ring::default_provider().install_default();
+        let verifier = crate::tls_verify::SoftChainCertVerifier::new(
+            "tg_proxy",
+            TG_WS_PINNED_SPKI_SHA256,
+        );
         let mut cfg = ClientConfig::builder()
             .dangerous()
-            .with_custom_certificate_verifier(Arc::new(NoVerify))
+            .with_custom_certificate_verifier(Arc::new(verifier))
             .with_no_client_auth();
         cfg.resumption = rustls::client::Resumption::in_memory_sessions(100);
         Arc::new(cfg)
@@ -337,7 +295,7 @@ impl TgProxyManager {
     }
 
     pub fn config(&self) -> TgProxyConfig {
-        self.config.read().unwrap().clone()
+        self.config.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn on_network_changed(&self, new_network_key: &str) {
@@ -347,13 +305,13 @@ impl TgProxyManager {
             new_network_key
         };
         {
-            let mut key_guard = self.current_network_key.write().unwrap();
+            let mut key_guard = self.current_network_key.write().unwrap_or_else(|e| e.into_inner());
             if key_guard.as_str() == norm {
                 return;
             }
             *key_guard = norm.to_string();
         }
-        let mut cd = self.cooldown.write().unwrap();
+        let mut cd = self.cooldown.write().unwrap_or_else(|e| e.into_inner());
         let cleared_direct = cd.direct_ip_fail_until.len();
         cd.direct_ip_fail_until.clear();
         cd.cf_429_until.clear();
@@ -367,7 +325,7 @@ impl TgProxyManager {
     }
 
     pub fn update_config(&self, cfg: TgProxyConfig) {
-        *self.config.write().unwrap() = cfg;
+        *self.config.write().unwrap_or_else(|e| e.into_inner()) = cfg;
     }
 
     pub fn is_running(&self) -> bool {
@@ -375,7 +333,7 @@ impl TgProxyManager {
     }
 
     pub fn status(&self) -> TgProxyStatus {
-        let cfg = self.config.read().unwrap().clone();
+        let cfg = self.config.read().unwrap_or_else(|e| e.into_inner()).clone();
         TgProxyStatus {
             running: self.running.load(Ordering::SeqCst),
             port: cfg.port,
@@ -389,7 +347,7 @@ impl TgProxyManager {
             cf_connections: self.stats.cf_ok.load(Ordering::Relaxed),
             bytes_up: self.stats.bytes_up.load(Ordering::Relaxed),
             bytes_down: self.stats.bytes_down.load(Ordering::Relaxed),
-            last_error: self.last_error.read().unwrap().clone(),
+            last_error: self.last_error.read().unwrap_or_else(|e| e.into_inner()).clone(),
         }
     }
 
@@ -406,16 +364,16 @@ impl TgProxyManager {
             .ok_or_else(|| "Некорректный 32-символьный hex-секрет MTProto".to_string())?;
 
         let my_gen = self.gen_counter.fetch_add(1, Ordering::SeqCst) + 1;
-        *self.last_error.write().unwrap() = None;
+        *self.last_error.write().unwrap_or_else(|e| e.into_inner()) = None;
         self.stats.reset();
         {
-            let mut cd = self.cooldown.write().unwrap();
+            let mut cd = self.cooldown.write().unwrap_or_else(|e| e.into_inner());
             cd.direct_ip_fail_until.clear();
             cd.cf_429_until.clear();
         }
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        *self.shutdown_tx.lock().unwrap() = Some(shutdown_tx);
+        *self.shutdown_tx.lock().unwrap_or_else(|e| e.into_inner()) = Some(shutdown_tx);
 
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
         let mgr = self.clone();
@@ -431,7 +389,7 @@ impl TgProxyManager {
                     Ok(r) => r,
                     Err(e) => {
                         let msg = format!("TG WS runtime err: {e}");
-                        *mgr.last_error.write().unwrap() = Some(msg.clone());
+                        *mgr.last_error.write().unwrap_or_else(|e| e.into_inner()) = Some(msg.clone());
                         let _ = ready_tx.send(Err(msg));
                         return;
                     }
@@ -457,7 +415,7 @@ impl TgProxyManager {
                             let msg = format!("Не удалось занять {bind_addr}: {e}");
                             diagnostics::record("ERROR", "tg_ws", &msg);
                             if mgr.gen_counter.load(Ordering::SeqCst) == my_gen {
-                                *mgr.last_error.write().unwrap() = Some(msg.clone());
+                                *mgr.last_error.write().unwrap_or_else(|e| e.into_inner()) = Some(msg.clone());
                                 mgr.running.store(false, Ordering::SeqCst);
                                 jni_bridge::emit_status_event();
                             }
@@ -465,6 +423,12 @@ impl TgProxyManager {
                             return;
                         }
                     };
+
+                    if *shutdown_rx.borrow() || mgr.gen_counter.load(Ordering::SeqCst) != my_gen {
+                        drop(listener);
+                        let _ = ready_tx.send(Err("TG WS Proxy остановлен во время запуска".to_string()));
+                        return;
+                    }
 
                     mgr.running.store(true, Ordering::SeqCst);
                     diagnostics::record(
@@ -554,7 +518,8 @@ impl TgProxyManager {
     }
 
     pub fn stop(&self) {
-        if let Some(tx) = self.shutdown_tx.lock().unwrap().take() {
+        self.gen_counter.fetch_add(1, Ordering::SeqCst);
+        if let Some(tx) = self.shutdown_tx.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = tx.send(true);
         }
         self.running.store(false, Ordering::SeqCst);
@@ -589,7 +554,7 @@ impl TgProxyManager {
         let direct_on_cooldown = self
             .cooldown
             .read()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .direct_ip_fail_until
             .get(direct_ip)
             .map(|&t| t > Instant::now())
@@ -611,7 +576,7 @@ impl TgProxyManager {
                         // ISP blocks 149.154.0.0/16 by TCP timeout -> put on 10m cooldown immediately
                         self.cooldown
                             .write()
-                            .unwrap()
+                            .unwrap_or_else(|e| e.into_inner())
                             .direct_ip_fail_until
                             .insert(direct_ip.to_string(), Instant::now() + Duration::from_secs(600));
                         diagnostics::record(
@@ -649,7 +614,7 @@ impl TgProxyManager {
                     Ok(ws) => {
                         self.cooldown
                             .write()
-                            .unwrap()
+                            .unwrap_or_else(|e| e.into_inner())
                             .cf_best_by_dc
                             .insert(eff_dc, base.clone());
                         diagnostics::record(
@@ -665,7 +630,7 @@ impl TgProxyManager {
                     Err(WsErr::HttpStatus(429)) => {
                         self.cooldown
                             .write()
-                            .unwrap()
+                            .unwrap_or_else(|e| e.into_inner())
                             .cf_429_until
                             .insert(base.clone(), Instant::now() + Duration::from_secs(90));
                         diagnostics::record("WARN", "tg_ws", format!("CF {base} -> 429 cooldown 90s"));
@@ -681,7 +646,7 @@ impl TgProxyManager {
 
     fn ordered_cf_domains(&self, dc: i32, custom: &str) -> Vec<String> {
         let now = Instant::now();
-        let cd = self.cooldown.read().unwrap();
+        let cd = self.cooldown.read().unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::new();
         let mut seen = HashSet::new();
 
@@ -861,7 +826,7 @@ async fn refresh_cf_domains_bg(cooldown: Arc<RwLock<CooldownState>>) {
         }
     }
     if fetched.len() >= 3 {
-        let mut cd = cooldown.write().unwrap();
+        let mut cd = cooldown.write().unwrap_or_else(|e| e.into_inner());
         for existing in default_cfproxy_domains() {
             if seen.insert(existing.clone()) {
                 fetched.push(existing);
@@ -1543,7 +1508,14 @@ async fn ws_connect_tcp(
     #[cfg(unix)]
     {
         let fd = sock.as_raw_fd();
-        let _ = jni_bridge::protect_socket(fd);
+        if !jni_bridge::protect_socket(fd) {
+            diagnostics::record(
+                "WARN",
+                "tg_proxy",
+                format!("protect_socket({fd}) failed for {addr}; aborting to avoid VPN loop"),
+            );
+            return Err(WsErr::Other("protect_socket failed".into()));
+        }
         unsafe {
             let one: libc::c_int = 1;
             libc::setsockopt(
@@ -1560,6 +1532,19 @@ async fn ws_connect_tcp(
         .await
         .map_err(|_| WsErr::Timeout)??;
     let _ = raw.set_nodelay(true);
+
+    if host_header.is_empty()
+        || path.is_empty()
+        || !path.starts_with('/')
+        || host_header
+            .bytes()
+            .any(|b| b == b'\r' || b == b'\n' || b.is_ascii_whitespace() || b.is_ascii_control())
+        || path
+            .bytes()
+            .any(|b| b == b'\r' || b == b'\n' || b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return Err(WsErr::Other("invalid websocket host/path".into()));
+    }
 
     let mut key_bytes = [0u8; 16];
     rand::thread_rng().fill_bytes(&mut key_bytes);

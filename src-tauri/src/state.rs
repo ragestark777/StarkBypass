@@ -141,6 +141,7 @@ pub struct AppState {
     pub connected_at_ms: AtomicU64,
     pub active_strategy: RwLock<DpiStrategy>,
     pub network: RwLock<NetworkContext>,
+    pub youtube_route_pref: RwLock<String>,
     pub doh_url: RwLock<String>,
     pub doh_resolver: Arc<DohResolver>,
     pub split_tunnel_mode: RwLock<String>,
@@ -267,6 +268,14 @@ impl AppState {
             doh_resolver.clone(),
         ));
 
+        let default_net = NetworkContext::default();
+        let initial_yt_route = db
+            .get_network_youtube_route(&default_net.network_key)
+            .ok()
+            .flatten()
+            .filter(|v| v == "local_dpi" || v == "warp")
+            .unwrap_or_else(|| "warp".to_string());
+
         Self {
             db,
             vpn_state: RwLock::new(VpnLifecycle::Disconnected),
@@ -279,7 +288,8 @@ impl AppState {
             tx_speed: AtomicU64::new(0),
             connected_at_ms: AtomicU64::new(0),
             active_strategy: RwLock::new(initial_strategy),
-            network: RwLock::new(NetworkContext::default()),
+            network: RwLock::new(default_net),
+            youtube_route_pref: RwLock::new(initial_yt_route),
             doh_resolver,
             doh_url: RwLock::new(doh_url),
             split_tunnel_mode: RwLock::new(split_mode),
@@ -291,15 +301,15 @@ impl AppState {
     }
 
     pub fn snapshot(&self) -> StatusSnapshot {
-        let state = *self.vpn_state.read().unwrap();
-        let net = self.network.read().unwrap().clone();
-        let strat = self.active_strategy.read().unwrap().clone();
-        let doh_url = self.doh_url.read().unwrap().clone();
-        let split_tunnel_mode = self.split_tunnel_mode.read().unwrap().clone();
-        let hybrid_config = self.hybrid_config.read().unwrap().clone();
+        let state = *self.vpn_state.read().unwrap_or_else(|e| e.into_inner());
+        let net = self.network.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let strat = self.active_strategy.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let doh_url = self.doh_url.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let split_tunnel_mode = self.split_tunnel_mode.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let hybrid_config = self.hybrid_config.read().unwrap_or_else(|e| e.into_inner()).clone();
         let tg_proxy = self.tg_proxy.status();
         let warp = self.warp.status_for_network(&net.network_key);
-        let last_error = self.last_error.read().unwrap().clone();
+        let last_error = self.last_error.read().unwrap_or_else(|e| e.into_inner()).clone();
 
         StatusSnapshot {
             state,

@@ -8,6 +8,7 @@ mod jni_bridge;
 mod socks5;
 mod state;
 mod tg_ws_proxy;
+mod tls_verify;
 mod tun_router;
 mod warp;
 mod warp_masque;
@@ -51,7 +52,8 @@ pub fn run() {
             .app_data_dir()
             .unwrap_or_else(|_| std::env::temp_dir().join("starkbypass"));
 
-        let shared = jni_bridge::init_shared_state(data_dir);
+        let shared = jni_bridge::init_shared_state(data_dir)
+            .map_err(|e| std::io::Error::other(format!("init_shared_state failed: {e}")))?;
         app.manage(shared);
 
         #[cfg(target_os = "android")]

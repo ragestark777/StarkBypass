@@ -10,16 +10,33 @@ static GLOBAL_STATE: OnceLock<Arc<AppState>> = OnceLock::new();
 #[cfg(target_os = "android")]
 static APP_HANDLE: OnceLock<tauri::AppHandle> = OnceLock::new();
 
-pub fn init_shared_state(data_dir: PathBuf) -> Arc<AppState> {
-    GLOBAL_STATE
-        .get_or_init(|| {
-            let db_path = data_dir.join("starkbypass.db");
-            let db = Arc::new(
-                Database::open(&db_path).expect("failed to initialize StarkBypass SQLite database"),
+pub fn init_shared_state(data_dir: PathBuf) -> Result<Arc<AppState>, String> {
+    if let Some(existing) = GLOBAL_STATE.get() {
+        return Ok(existing.clone());
+    }
+    let db_path = data_dir.join("starkbypass.db");
+    let db = match Database::open(&db_path) {
+        Ok(db) => Arc::new(db),
+        Err(err) => {
+            diagnostics::record(
+                "ERROR",
+                "db",
+                format!(
+                    "Failed to open SQLite DB at {}: {err}; falling back to in-memory DB",
+                    db_path.display()
+                ),
             );
-            Arc::new(AppState::new(db))
-        })
-        .clone()
+            Arc::new(Database::open_in_memory().map_err(|mem_err| {
+                format!("SQLite disk ({err}) and in-memory ({mem_err}) open failed")
+            })?)
+        }
+    };
+    let state = Arc::new(AppState::new(db));
+    let _ = GLOBAL_STATE.set(state);
+    GLOBAL_STATE
+        .get()
+        .cloned()
+        .ok_or_else(|| "GLOBAL_STATE initialization failed".to_string())
 }
 
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
@@ -69,7 +86,7 @@ pub fn apply_network_change_if_needed(
     };
 
     let (prev_key, prev_type) = {
-        let cur = state.network.read().unwrap();
+        let cur = state.network.read().unwrap_or_else(|e| e.into_inner());
         (cur.network_key.clone(), cur.network_type.clone())
     };
     if prev_key == ctx.network_key && prev_type == ctx.network_type {
@@ -77,7 +94,7 @@ pub fn apply_network_change_if_needed(
     }
 
     if let Ok(Some(saved)) = state.db.get_network_strategy(&ctx.network_key) {
-        *state.active_strategy.write().unwrap() = saved.clone();
+        *state.active_strategy.write().unwrap_or_else(|e| e.into_inner()) = saved.clone();
         let _ = state.db.set_setting("last_strategy_id", &saved.id);
         diagnostics::record(
             "INFO",
@@ -85,9 +102,20 @@ pub fn apply_network_change_if_needed(
             format!("Applied saved strategy '{}' for {}", saved.name, ctx.display_name),
         );
     }
+    let saved_yt_route = state
+        .db
+        .get_network_youtube_route(&ctx.network_key)
+        .ok()
+        .flatten()
+        .filter(|v| v == "local_dpi" || v == "warp")
+        .unwrap_or_else(|| "warp".to_string());
+    *state
+        .youtube_route_pref
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = saved_yt_route;
 
     let new_key = ctx.network_key.clone();
-    *state.network.write().unwrap() = ctx;
+    *state.network.write().unwrap_or_else(|e| e.into_inner()) = ctx;
     if prev_key != new_key {
         if new_key != "offline" {
             state.doh_resolver.on_network_changed(&new_key);
@@ -164,7 +192,18 @@ mod android_jni {
             .map(|s| s.into())
             .unwrap_or_else(|_| "/data/data/com.starkbypass.app/files".to_string());
 
-        let state = init_shared_state(PathBuf::from(dir_str));
+        let state = match init_shared_state(PathBuf::from(dir_str)) {
+            Ok(s) => s,
+            Err(e) => {
+                if tun_fd >= 0 {
+                    unsafe {
+                        libc::close(tun_fd);
+                    }
+                }
+                diagnostics::record("ERROR", "jni", format!("nativeStartTun state init failed: {e}"));
+                return JNI_FALSE;
+            }
+        };
         if let Ok(global_ref) = env.new_global_ref(service) {
             let holder = VPN_SERVICE.get_or_init(|| Mutex::new(None));
             if let Ok(mut g) = holder.lock() {
@@ -192,7 +231,7 @@ mod android_jni {
     ) {
         if let Some(state) = shared_state() {
             tun_router::stop_engine(&state);
-            *state.vpn_state.write().unwrap() = VpnLifecycle::Disconnected;
+            *state.vpn_state.write().unwrap_or_else(|e| e.into_inner()) = VpnLifecycle::Disconnected;
         }
         if let Some(holder) = VPN_SERVICE.get() {
             if let Ok(mut g) = holder.lock() {
@@ -212,7 +251,13 @@ mod android_jni {
             .get_string(&files_dir)
             .map(|s| s.into())
             .unwrap_or_else(|_| "/data/data/com.starkbypass.app/files".to_string());
-        let state = init_shared_state(PathBuf::from(dir_str));
+        let state = match init_shared_state(PathBuf::from(dir_str)) {
+            Ok(s) => s,
+            Err(e) => {
+                diagnostics::record("ERROR", "tg_ws", format!("nativeStartTgProxy state init failed: {e}"));
+                return JNI_FALSE;
+            }
+        };
         match state.tg_proxy.start() {
             Ok(()) => {
                 emit_status_event();

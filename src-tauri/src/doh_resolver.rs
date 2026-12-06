@@ -82,7 +82,7 @@ impl DohResolver {
     }
 
     fn current_net_key(&self) -> String {
-        self.current_network_key.read().unwrap().clone()
+        self.current_network_key.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     #[cfg_attr(not(unix), allow(dead_code))]
@@ -93,15 +93,15 @@ impl DohResolver {
             new_network_key
         };
         {
-            let mut key_guard = self.current_network_key.write().unwrap();
+            let mut key_guard = self.current_network_key.write().unwrap_or_else(|e| e.into_inner());
             if key_guard.as_str() == norm {
                 return;
             }
             *key_guard = norm.to_string();
         }
-        self.endpoint_cooldowns.write().unwrap().clear();
-        self.cache.write().unwrap().clear();
-        *self.client.write().unwrap() = build_doh_client();
+        self.endpoint_cooldowns.write().unwrap_or_else(|e| e.into_inner()).clear();
+        self.cache.write().unwrap_or_else(|e| e.into_inner()).clear();
+        *self.client.write().unwrap_or_else(|e| e.into_inner()) = build_doh_client();
     }
 
     pub fn set_suppress_googlevideo_nxdomain(&self, suppress: bool) {
@@ -115,17 +115,17 @@ impl DohResolver {
 
     #[cfg_attr(not(unix), allow(dead_code))]
     pub fn lookup_domain(&self, ip: Ipv4Addr) -> Option<String> {
-        self.ip_to_domains.read().unwrap().get(&ip).cloned()
+        self.ip_to_domains.read().unwrap_or_else(|e| e.into_inner()).get(&ip).cloned()
     }
 
     #[cfg_attr(not(unix), allow(dead_code))]
     pub fn is_googlevideo_ip(&self, ip: Ipv4Addr) -> bool {
-        self.googlevideo_ips.read().unwrap().contains(&ip)
+        self.googlevideo_ips.read().unwrap_or_else(|e| e.into_inner()).contains(&ip)
     }
 
     #[cfg_attr(not(unix), allow(dead_code))]
     pub fn should_limit_mss(&self, ip: Ipv4Addr) -> bool {
-        self.api_mss_ips.read().unwrap().contains(&ip)
+        self.api_mss_ips.read().unwrap_or_else(|e| e.into_inner()).contains(&ip)
     }
 
     pub fn is_dead_cache_subnet(ip: Ipv4Addr) -> bool {
@@ -140,7 +140,7 @@ impl DohResolver {
         let subnet = ipv4_subnet24(ip);
         self.dead_subnets_24
             .read()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .get(&(net_key, subnet))
             .map(|&exp| exp > now)
             .unwrap_or(false)
@@ -151,7 +151,7 @@ impl DohResolver {
         let net_key = self.current_net_key();
         self.dead_ips
             .read()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .get(&(net_key, ip))
             .map(|&exp| exp > now)
             .unwrap_or(false)
@@ -161,7 +161,7 @@ impl DohResolver {
     pub fn blacklist_ip(&self, ip: Ipv4Addr) {
         let now = Instant::now();
         let net_key = self.current_net_key();
-        let mut guard = self.dead_ips.write().unwrap();
+        let mut guard = self.dead_ips.write().unwrap_or_else(|e| e.into_inner());
         if guard.len() > 1024 {
             guard.retain(|_, &mut exp| exp > now);
         }
@@ -178,7 +178,7 @@ impl DohResolver {
         let subnet = ipv4_subnet24(ip);
 
         let learned = {
-            let mut fails = self.subnet_failures.write().unwrap();
+            let mut fails = self.subnet_failures.write().unwrap_or_else(|e| e.into_inner());
             if fails.len() > 512 {
                 fails.retain(|_, entries| {
                     entries.retain(|(_, ts)| now.duration_since(*ts) < SUBNET_FAIL_WINDOW);
@@ -192,7 +192,7 @@ impl DohResolver {
         };
 
         if learned {
-            let mut dead_subs = self.dead_subnets_24.write().unwrap();
+            let mut dead_subs = self.dead_subnets_24.write().unwrap_or_else(|e| e.into_inner());
             if dead_subs.len() > 256 {
                 dead_subs.retain(|_, &mut exp| exp > now);
             }
@@ -224,7 +224,7 @@ impl DohResolver {
         let net_key = self.current_net_key();
         self.dead_hosts
             .read()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .get(&(net_key, host.to_string()))
             .map(|&exp| exp > now)
             .unwrap_or(false)
@@ -233,7 +233,7 @@ impl DohResolver {
     fn mark_dead_host(&self, host: &str) {
         let now = Instant::now();
         let net_key = self.current_net_key();
-        let mut guard = self.dead_hosts.write().unwrap();
+        let mut guard = self.dead_hosts.write().unwrap_or_else(|e| e.into_inner());
         if guard.len() > 1024 {
             guard.retain(|_, &mut exp| exp > now);
         }
@@ -244,14 +244,14 @@ impl DohResolver {
         let until = Instant::now() + DOH_ENDPOINT_COOLDOWN;
         self.endpoint_cooldowns
             .write()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .insert(url.to_string(), until);
     }
 
     fn mark_endpoint_ok(&self, url: &str) {
-        self.endpoint_cooldowns.write().unwrap().remove(url);
+        self.endpoint_cooldowns.write().unwrap_or_else(|e| e.into_inner()).remove(url);
         let net_key = self.current_net_key();
-        let mut pref = self.preferred_doh_by_network.write().unwrap();
+        let mut pref = self.preferred_doh_by_network.write().unwrap_or_else(|e| e.into_inner());
         if pref.len() > 64 {
             pref.clear();
         }
@@ -263,7 +263,7 @@ impl DohResolver {
         let preferred = self
             .preferred_doh_by_network
             .read()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .get(&net_key)
             .cloned();
 
@@ -282,7 +282,7 @@ impl DohResolver {
             }
         }
 
-        let cooldowns = self.endpoint_cooldowns.read().unwrap();
+        let cooldowns = self.endpoint_cooldowns.read().unwrap_or_else(|e| e.into_inner());
         let mut ready = Vec::with_capacity(all.len());
         let mut cooled: Vec<(Instant, String)> = Vec::new();
         for url in all {
@@ -303,7 +303,7 @@ impl DohResolver {
         }
         let lower_name = name.to_ascii_lowercase();
         {
-            let mut domain_guard = self.ip_to_domains.write().unwrap();
+            let mut domain_guard = self.ip_to_domains.write().unwrap_or_else(|e| e.into_inner());
             if domain_guard.len() > 4096 {
                 domain_guard.clear();
             }
@@ -319,7 +319,7 @@ impl DohResolver {
             "www.youtube.com" | "youtube.com" | "m.youtube.com" | "youtubei.googleapis.com"
         );
         if is_googlevideo {
-            let mut guard = self.googlevideo_ips.write().unwrap();
+            let mut guard = self.googlevideo_ips.write().unwrap_or_else(|e| e.into_inner());
             if guard.len() > 2048 {
                 guard.clear();
             }
@@ -328,7 +328,7 @@ impl DohResolver {
             }
         }
         if is_api_mss {
-            let mut m_guard = self.api_mss_ips.write().unwrap();
+            let mut m_guard = self.api_mss_ips.write().unwrap_or_else(|e| e.into_inner());
             if m_guard.len() > 1024 {
                 m_guard.clear();
             }
@@ -340,13 +340,13 @@ impl DohResolver {
 
     pub async fn set_url(&self, url: String) {
         *self.doh_url.write().await = url;
-        self.endpoint_cooldowns.write().unwrap().clear();
+        self.endpoint_cooldowns.write().unwrap_or_else(|e| e.into_inner()).clear();
         let net_key = self.current_net_key();
         self.preferred_doh_by_network
             .write()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .remove(&net_key);
-        self.cache.write().unwrap().clear();
+        self.cache.write().unwrap_or_else(|e| e.into_inner()).clear();
     }
 
     pub async fn resolve_a(&self, host: &str) -> Vec<Ipv4Addr> {
@@ -375,7 +375,7 @@ impl DohResolver {
                 return Some(build_nxdomain(query_wire, q_end));
             }
             let cached_hit = {
-                let guard = self.cache.read().unwrap();
+                let guard = self.cache.read().unwrap_or_else(|e| e.into_inner());
                 guard
                     .get(&(name.clone(), qtype))
                     .filter(|e| e.expires_at > Instant::now() && e.wire_bytes.len() >= 12)
@@ -397,7 +397,7 @@ impl DohResolver {
 
         let primary_url = self.doh_url.read().await.clone();
         let urls = self.ordered_doh_urls(&primary_url, Instant::now());
-        let client = self.client.read().unwrap().clone();
+        let client = self.client.read().unwrap_or_else(|e| e.into_inner()).clone();
 
         let mut resolved: Option<(Vec<u8>, String)> = None;
         for url in urls {
@@ -469,7 +469,7 @@ impl DohResolver {
                         "doh",
                         format!("DNS NXDOMAIN {name} (qtype={qtype}) -> dead ISP cache IP"),
                     );
-                    let mut guard = self.cache.write().unwrap();
+                    let mut guard = self.cache.write().unwrap_or_else(|e| e.into_inner());
                     guard.insert(
                         (name, qtype),
                         CachedResponse {
@@ -487,7 +487,7 @@ impl DohResolver {
                 format!("DNS ok {name} (qtype={qtype}) via {used_url} ({}B)", resp.len()),
             );
             let ttl_secs = extract_min_ttl(&resp).clamp(15, 300);
-            let mut guard = self.cache.write().unwrap();
+            let mut guard = self.cache.write().unwrap_or_else(|e| e.into_inner());
             if guard.len() > 1024 {
                 let now = Instant::now();
                 guard.retain(|_, v| v.expires_at + STALE_CACHE_GRACE > now);
@@ -512,7 +512,7 @@ impl DohResolver {
         now: Instant,
     ) -> Option<Vec<u8>> {
         let mut resp = {
-            let guard = self.cache.read().unwrap();
+            let guard = self.cache.read().unwrap_or_else(|e| e.into_inner());
             guard
                 .get(&(name.to_string(), qtype))
                 .filter(|e| e.wire_bytes.len() >= 12 && e.expires_at + STALE_CACHE_GRACE > now)
@@ -539,7 +539,7 @@ impl DohResolver {
         if let Some((name, qtype, _)) = parse_question_key(query_wire) {
             self.record_resolved_ips(&name, resp_wire);
             let ttl_secs = extract_min_ttl(resp_wire).clamp(15, 300);
-            let mut guard = self.cache.write().unwrap();
+            let mut guard = self.cache.write().unwrap_or_else(|e| e.into_inner());
             if guard.len() > 1024 {
                 let now = Instant::now();
                 guard.retain(|_, v| v.expires_at > now);
