@@ -3,10 +3,106 @@ use rustls::client::WebPkiServerVerifier;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{CertificateError, DigitallySignedStruct, RootCertStore, SignatureScheme};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use crate::diagnostics;
+
+const MAX_SPKI_OBSERVATIONS: usize = 32;
+
+#[derive(Debug, Clone)]
+struct SpkiObservation {
+    seen_count: u64,
+    networks: BTreeSet<String>,
+}
+
+static CURRENT_NET_TAG: OnceLock<RwLock<String>> = OnceLock::new();
+static OBSERVED_SPKIS: OnceLock<Mutex<HashMap<(String, String), SpkiObservation>>> =
+    OnceLock::new();
+
+fn sanitize_network_tag(network_key: &str) -> String {
+    let trimmed = network_key.trim();
+    if trimmed.starts_with("cell_") {
+        trimmed.to_string()
+    } else if trimmed.starts_with("wifi") {
+        "wifi".to_string()
+    } else if trimmed.is_empty() || trimmed == "default" {
+        "unknown".to_string()
+    } else {
+        "other".to_string()
+    }
+}
+
+pub fn set_current_network_key(network_key: &str) {
+    let lock = CURRENT_NET_TAG.get_or_init(|| RwLock::new("unknown".to_string()));
+    *lock.write().unwrap_or_else(|e| e.into_inner()) = sanitize_network_tag(network_key);
+}
+
+fn current_network_tag() -> String {
+    CURRENT_NET_TAG
+        .get_or_init(|| RwLock::new("unknown".to_string()))
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+fn record_observed_spki_in(
+    map: &mut HashMap<(String, String), SpkiObservation>,
+    endpoint: &str,
+    spki_hex: &str,
+    net_tag: &str,
+) {
+    let key = (endpoint.to_string(), spki_hex.to_string());
+    if !map.contains_key(&key) && map.len() >= MAX_SPKI_OBSERVATIONS {
+        if let Some(evict_key) = map
+            .iter()
+            .min_by_key(|(_, v)| v.seen_count)
+            .map(|(k, _)| k.clone())
+        {
+            map.remove(&evict_key);
+        }
+    }
+    let entry = map.entry(key).or_insert_with(|| SpkiObservation {
+        seen_count: 0,
+        networks: BTreeSet::new(),
+    });
+    entry.seen_count = entry.seen_count.saturating_add(1);
+    if entry.networks.len() < 8 {
+        entry.networks.insert(net_tag.to_string());
+    }
+}
+
+fn format_spki_observations(map: &HashMap<(String, String), SpkiObservation>) -> String {
+    if map.is_empty() {
+        return "SPKI Observed: none".to_string();
+    }
+    let mut rows: Vec<(&(String, String), &SpkiObservation)> = map.iter().collect();
+    rows.sort_by(|a, b| {
+        b.1.seen_count
+            .cmp(&a.1.seen_count)
+            .then_with(|| a.0 .0.cmp(&b.0 .0))
+            .then_with(|| a.0 .1.cmp(&b.0 .1))
+    });
+    let parts: Vec<String> = rows
+        .into_iter()
+        .take(8)
+        .map(|((ep, spki), obs)| {
+            let nets: Vec<&str> = obs.networks.iter().map(String::as_str).collect();
+            format!(
+                "{ep}={spki} (seen={}, nets={})",
+                obs.seen_count,
+                nets.join("|")
+            )
+        })
+        .collect();
+    format!("SPKI Observed: {}", parts.join("; "))
+}
+
+pub fn format_spki_diagnostics_line() -> String {
+    let lock = OBSERVED_SPKIS.get_or_init(|| Mutex::new(HashMap::new()));
+    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    format_spki_observations(&guard)
+}
 
 /// Custom rustls 0.23 `ServerCertVerifier` for DPI-bypass / SNI-fronting paths.
 ///
@@ -23,6 +119,7 @@ use crate::diagnostics;
 #[derive(Debug)]
 pub struct SoftChainCertVerifier {
     tag: &'static str,
+    endpoint_label: Option<String>,
     pinned_spki_sha256: &'static [&'static str],
     webpki: Option<Arc<WebPkiServerVerifier>>,
     tofu_spki: Mutex<HashMap<String, String>>,
@@ -30,6 +127,14 @@ pub struct SoftChainCertVerifier {
 
 impl SoftChainCertVerifier {
     pub fn new(tag: &'static str, pinned_spki_sha256: &'static [&'static str]) -> Self {
+        Self::new_with_endpoint(tag, pinned_spki_sha256, None)
+    }
+
+    pub fn new_with_endpoint(
+        tag: &'static str,
+        pinned_spki_sha256: &'static [&'static str],
+        endpoint_label: Option<String>,
+    ) -> Self {
         let mut root_store = RootCertStore::empty();
         root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -45,6 +150,7 @@ impl SoftChainCertVerifier {
         }
         Self {
             tag,
+            endpoint_label,
             pinned_spki_sha256,
             webpki,
             tofu_spki: Mutex::new(HashMap::new()),
@@ -83,6 +189,16 @@ impl ServerCertVerifier for SoftChainCertVerifier {
         let spki_hex = extract_spki_sha256_hex(end_entity.as_ref())
             .unwrap_or_else(|| sha256_hex(end_entity.as_ref()));
         let peer_label = server_name.to_str();
+        let obs_endpoint = self
+            .endpoint_label
+            .as_deref()
+            .unwrap_or(self.tag);
+        let net_tag = current_network_tag();
+        {
+            let lock = OBSERVED_SPKIS.get_or_init(|| Mutex::new(HashMap::new()));
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            record_observed_spki_in(&mut guard, obs_endpoint, &spki_hex, &net_tag);
+        }
 
         if !self.pinned_spki_sha256.is_empty() {
             if self
@@ -292,5 +408,39 @@ mod tests {
     fn reject_truncated_der_safely() {
         assert!(extract_spki_sha256_hex(&[]).is_none());
         assert!(extract_spki_sha256_hex(&[0x30, 0x82, 0x01]).is_none());
+    }
+
+    #[test]
+    fn test_spki_observation_registry_and_diagnostics_line() {
+        let mut map = HashMap::new();
+        assert_eq!(format_spki_observations(&map), "SPKI Observed: none");
+
+        let fp = "eb591b36ab26ba617e98371918c10bcdeae3742db6e76543f94be524dce1d555";
+        record_observed_spki_in(
+            &mut map,
+            "162.159.198.2:443",
+            fp,
+            &sanitize_network_tag("cell_25002"),
+        );
+        record_observed_spki_in(
+            &mut map,
+            "162.159.198.2:443",
+            fp,
+            &sanitize_network_tag("wifi_home_secret_ssid"),
+        );
+        record_observed_spki_in(
+            &mut map,
+            "162.159.198.2:443",
+            fp,
+            &sanitize_network_tag("cell_25002"),
+        );
+
+        let line = format_spki_observations(&map);
+        assert_eq!(
+            line,
+            format!("SPKI Observed: 162.159.198.2:443={fp} (seen=3, nets=cell_25002|wifi)")
+        );
+        // Must never leak raw Wi-Fi SSID
+        assert!(!line.contains("secret_ssid"));
     }
 }

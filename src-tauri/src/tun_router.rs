@@ -675,6 +675,8 @@ mod unix_tun {
                         &mut udp_sessions,
                         &dns_sem,
                         &yt_fallback_gate,
+                        my_gen,
+                        &shutdown_rx,
                     );
                 }
                 _ = wake_notify.notified() => {}
@@ -700,6 +702,8 @@ mod unix_tun {
                     &mut udp_sessions,
                     &dns_sem,
                     &yt_fallback_gate,
+                    my_gen,
+                    &shutdown_rx,
                 );
             }
 
@@ -850,6 +854,8 @@ mod unix_tun {
         udp_sessions: &mut HashMap<FlowKey, mpsc::Sender<Vec<u8>>>,
         dns_sem: &Arc<Semaphore>,
         yt_fallback_gate: &Arc<Mutex<YoutubeFallbackGate>>,
+        my_gen: u64,
+        shutdown_rx: &watch::Receiver<bool>,
     ) {
         if pkt.len() < 20 {
             return;
@@ -1091,6 +1097,8 @@ mod unix_tun {
                     let wake = wake_notify.clone();
                     let doh_task = doh.clone();
                     let warp_task = state.warp.clone();
+                    let state_task = state.clone();
+                    let shutdown_task = shutdown_rx.clone();
                     let yt_gate_task = yt_fallback_gate.clone();
                     let current_net_key = state
                         .network
@@ -1154,6 +1162,18 @@ mod unix_tun {
                                 || domain_label.to_ascii_lowercase().contains("googlevideo");
                             let is_yt_fallback = is_youtube_dpi_fallback_domain(&domain_label)
                                 || is_media_stream;
+                            let engine_stopping = || {
+                                is_engine_stopping(
+                                    state_task.engine_gen.load(Ordering::SeqCst),
+                                    my_gen,
+                                    *shutdown_task.borrow(),
+                                    warp_task.is_running(),
+                                )
+                            };
+
+                            if engine_stopping() {
+                                return;
+                            }
 
                             let mut skip_warp_for_local_dpi = false;
                             if is_yt_fallback {
@@ -1188,11 +1208,14 @@ mod unix_tun {
 
                             if !skip_warp_for_local_dpi && !warp_task.is_ready() {
                                 let _ = warp_task.wait_until_ready(Duration::from_secs(6)).await;
+                                if engine_stopping() {
+                                    return;
+                                }
                                 if !warp_task.is_ready() && is_yt_fallback {
                                     let (_, transition) = yt_gate_task
                                         .lock()
                                         .unwrap_or_else(|e| e.into_inner())
-                                        .evaluate(Instant::now(), false);
+                                        .evaluate_if_active(Instant::now(), false, engine_stopping());
                                     log_youtube_fallback_transition(transition, &warp_task);
                                     warp_task.record_local_dpi_fallback();
                                     diagnostics::record(
@@ -1210,6 +1233,9 @@ mod unix_tun {
                                 let mut conn = warp_task
                                     .connect_tcp(dst_ip, dst_port, is_media_stream)
                                     .await;
+                                if engine_stopping() {
+                                    return;
+                                }
                                 if let Err(ref first_err) = conn {
                                     if warp::is_retryable_warp_connect_err(first_err) {
                                         diagnostics::record(
@@ -1220,9 +1246,15 @@ mod unix_tun {
                                         let _ = warp_task
                                             .wait_until_ready(Duration::from_millis(3500))
                                             .await;
+                                        if engine_stopping() {
+                                            return;
+                                        }
                                         conn = warp_task
                                             .connect_tcp(dst_ip, dst_port, is_media_stream)
                                             .await;
+                                        if engine_stopping() {
+                                            return;
+                                        }
                                     }
                                 }
                                 Some(conn)
@@ -1306,6 +1338,9 @@ mod unix_tun {
                                                             wake.notify_one();
                                                         }
                                                         Some(WarpStreamMsg::Reset) => {
+                                                            if engine_stopping() {
+                                                                return;
+                                                            }
                                                             if stream_rx_bytes == 0 {
                                                                 if let Some(replay_bytes) = replay.try_take_retry(Instant::now()) {
                                                                     let exclude = if current_worker_id.is_empty() {
@@ -1363,12 +1398,15 @@ mod unix_tun {
                                                                     }
                                                                 }
 
+                                                                if engine_stopping() {
+                                                                    return;
+                                                                }
                                                                 if is_yt_fallback {
                                                                     if let Some(fallback_payload) = replay.take_fallback_payload() {
                                                                         let transition = yt_gate_task
                                                                             .lock()
                                                                             .unwrap_or_else(|e| e.into_inner())
-                                                                            .record_double_zero_rx(Instant::now());
+                                                                            .record_double_zero_rx_if_active(Instant::now(), engine_stopping());
                                                                         log_youtube_fallback_transition(transition, &warp_task);
                                                                         warp_task.record_local_dpi_fallback();
                                                                         diagnostics::record(
@@ -1423,11 +1461,18 @@ mod unix_tun {
                                         }
                                     }
                                     Err(err) => {
+                                        if engine_stopping() {
+                                            return;
+                                        }
                                         if is_yt_fallback {
                                             let (_, transition) = yt_gate_task
                                                 .lock()
                                                 .unwrap_or_else(|e| e.into_inner())
-                                                .evaluate(Instant::now(), warp_task.is_ready());
+                                                .evaluate_if_active(
+                                                    Instant::now(),
+                                                    warp_task.is_ready(),
+                                                    engine_stopping(),
+                                                );
                                             log_youtube_fallback_transition(transition, &warp_task);
                                             warp_task.record_local_dpi_fallback();
                                             diagnostics::record(
@@ -1907,6 +1952,16 @@ struct YoutubeFallbackGate {
 }
 
 #[cfg_attr(not(unix), allow(dead_code))]
+fn is_engine_stopping(
+    current_engine_gen: u64,
+    task_engine_gen: u64,
+    shutdown_requested: bool,
+    warp_running: bool,
+) -> bool {
+    shutdown_requested || current_engine_gen != task_engine_gen || !warp_running
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
 impl YoutubeFallbackGate {
     fn new(min_hold: Duration, recovery_hold: Duration, double_zero_rx_threshold: u32) -> Self {
         Self {
@@ -2000,6 +2055,29 @@ impl YoutubeFallbackGate {
 
     fn record_warp_rx_success(&mut self) {
         self.consecutive_double_zero_rx = 0;
+    }
+
+    fn evaluate_if_active(
+        &mut self,
+        now: Instant,
+        warp_pool_healthy: bool,
+        engine_stopping: bool,
+    ) -> (bool, YoutubeFallbackTransition) {
+        if engine_stopping {
+            return (false, YoutubeFallbackTransition::None);
+        }
+        self.evaluate(now, warp_pool_healthy)
+    }
+
+    fn record_double_zero_rx_if_active(
+        &mut self,
+        now: Instant,
+        engine_stopping: bool,
+    ) -> YoutubeFallbackTransition {
+        if engine_stopping {
+            return YoutubeFallbackTransition::None;
+        }
+        self.record_double_zero_rx(now)
     }
 }
 
@@ -2212,5 +2290,55 @@ mod tests {
         assert!(gate.is_in_local_dpi());
         assert!(gate.sync_network("cell_mts"));
         assert!(!gate.is_in_local_dpi());
+    }
+
+    #[test]
+    fn test_youtube_fallback_gate_ignores_engine_shutdown_and_gen_change() {
+        let t0 = Instant::now();
+        let mut gate = YoutubeFallbackGate::new(
+            Duration::from_secs(30),
+            Duration::from_secs(25),
+            2,
+        );
+
+        // Shutdown requested -> stopping=true -> must NOT switch route or mark gate active
+        let stop_by_flag = is_engine_stopping(5, 5, true, true);
+        assert!(stop_by_flag);
+        assert_eq!(
+            gate.evaluate_if_active(t0, false, stop_by_flag),
+            (false, YoutubeFallbackTransition::None)
+        );
+        assert!(!gate.is_in_local_dpi());
+
+        // Engine generation changed (restart/stop_engine) -> stopping=true -> no route switch
+        let stop_by_gen = is_engine_stopping(6, 5, false, true);
+        assert!(stop_by_gen);
+        assert_eq!(
+            gate.evaluate_if_active(t0 + Duration::from_secs(1), false, stop_by_gen),
+            (false, YoutubeFallbackTransition::None)
+        );
+        assert!(!gate.is_in_local_dpi());
+
+        // WARP stopped -> stopping=true -> double zero-RX resets from abort_all_sessions ignored
+        let stop_by_warp = is_engine_stopping(5, 5, false, false);
+        assert!(stop_by_warp);
+        assert_eq!(
+            gate.record_double_zero_rx_if_active(t0 + Duration::from_secs(2), stop_by_warp),
+            YoutubeFallbackTransition::None
+        );
+        assert_eq!(
+            gate.record_double_zero_rx_if_active(t0 + Duration::from_secs(3), stop_by_warp),
+            YoutubeFallbackTransition::None
+        );
+        assert!(!gate.is_in_local_dpi());
+
+        // While engine is active (stopping=false), real pool failure still switches normally
+        let active = is_engine_stopping(5, 5, false, true);
+        assert!(!active);
+        assert_eq!(
+            gate.evaluate_if_active(t0 + Duration::from_secs(4), false, active),
+            (true, YoutubeFallbackTransition::EnteredLocalDpi("warp_pool_unhealthy"))
+        );
+        assert!(gate.is_in_local_dpi());
     }
 }

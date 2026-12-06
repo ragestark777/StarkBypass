@@ -115,6 +115,7 @@ pub fn apply_network_change_if_needed(
         .unwrap_or_else(|e| e.into_inner()) = saved_yt_route;
 
     let new_key = ctx.network_key.clone();
+    crate::tls_verify::set_current_network_key(&new_key);
     *state.network.write().unwrap_or_else(|e| e.into_inner()) = ctx;
     if prev_key != new_key {
         if new_key != "offline" {

@@ -24,6 +24,20 @@ pub struct ServiceProbeRecord {
     pub checked_at: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MasqueComboRecord {
+    pub network_key: String,
+    pub endpoint: String,
+    pub sni: String,
+    pub good_rx_count: u32,
+    pub best_rx_bytes: u64,
+    pub best_uptime_secs: u64,
+    pub penalty: u32,
+    pub last_reason: String,
+    pub penalty_updated_unix: u64,
+    pub last_touched_unix: u64,
+}
+
 pub struct Database {
     conn: Mutex<Connection>,
 }
@@ -110,6 +124,20 @@ impl Database {
                 latency_ms INTEGER NOT NULL,
                 ok INTEGER NOT NULL,
                 checked_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS masque_combo_stats (
+                network_key TEXT NOT NULL,
+                endpoint TEXT NOT NULL,
+                sni TEXT NOT NULL,
+                good_rx_count INTEGER NOT NULL DEFAULT 0,
+                best_rx_bytes INTEGER NOT NULL DEFAULT 0,
+                best_uptime_secs INTEGER NOT NULL DEFAULT 0,
+                penalty INTEGER NOT NULL DEFAULT 0,
+                last_reason TEXT NOT NULL DEFAULT '',
+                penalty_updated_unix INTEGER NOT NULL DEFAULT 0,
+                last_touched_unix INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (network_key, endpoint, sni)
             );
             "#,
         )?;
@@ -598,6 +626,79 @@ impl Database {
                 probe.checked_at as i64,
             ],
         )?;
+        Ok(())
+    }
+
+    pub fn load_masque_combo_stats(
+        &self,
+        network_key: &str,
+        limit: usize,
+    ) -> Result<Vec<MasqueComboRecord>, rusqlite::Error> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare(
+            "SELECT network_key, endpoint, sni, good_rx_count, best_rx_bytes, best_uptime_secs, penalty, last_reason, penalty_updated_unix, last_touched_unix \
+             FROM masque_combo_stats WHERE network_key = ?1 ORDER BY last_touched_unix DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![network_key, limit as i64], |r| {
+            Ok(MasqueComboRecord {
+                network_key: r.get(0)?,
+                endpoint: r.get(1)?,
+                sni: r.get(2)?,
+                good_rx_count: r.get::<_, i64>(3)?.max(0) as u32,
+                best_rx_bytes: r.get::<_, i64>(4)?.max(0) as u64,
+                best_uptime_secs: r.get::<_, i64>(5)?.max(0) as u64,
+                penalty: r.get::<_, i64>(6)?.max(0) as u32,
+                last_reason: r.get(7)?,
+                penalty_updated_unix: r.get::<_, i64>(8)?.max(0) as u64,
+                last_touched_unix: r.get::<_, i64>(9)?.max(0) as u64,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_masque_combo_stat(
+        &self,
+        rec: &MasqueComboRecord,
+        max_per_network: usize,
+    ) -> Result<(), rusqlite::Error> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            r#"
+            INSERT INTO masque_combo_stats (
+                network_key, endpoint, sni, good_rx_count, best_rx_bytes, best_uptime_secs,
+                penalty, last_reason, penalty_updated_unix, last_touched_unix
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            ON CONFLICT(network_key, endpoint, sni) DO UPDATE SET
+                good_rx_count = excluded.good_rx_count,
+                best_rx_bytes = excluded.best_rx_bytes,
+                best_uptime_secs = excluded.best_uptime_secs,
+                penalty = excluded.penalty,
+                last_reason = excluded.last_reason,
+                penalty_updated_unix = excluded.penalty_updated_unix,
+                last_touched_unix = excluded.last_touched_unix
+            "#,
+            params![
+                rec.network_key,
+                rec.endpoint,
+                rec.sni,
+                rec.good_rx_count as i64,
+                rec.best_rx_bytes as i64,
+                rec.best_uptime_secs as i64,
+                rec.penalty as i64,
+                rec.last_reason,
+                rec.penalty_updated_unix as i64,
+                rec.last_touched_unix as i64,
+            ],
+        )?;
+        let _ = conn.execute(
+            "DELETE FROM masque_combo_stats WHERE network_key = ?1 AND rowid NOT IN (\
+             SELECT rowid FROM masque_combo_stats WHERE network_key = ?1 ORDER BY last_touched_unix DESC LIMIT ?2)",
+            params![rec.network_key, max_per_network as i64],
+        );
         Ok(())
     }
 }

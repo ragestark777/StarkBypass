@@ -536,13 +536,22 @@ pub fn build_self_signed_p256_cert(pkcs8_der: &[u8]) -> Result<Vec<u8>, String> 
     Ok(der_wrap(0x30, &cert_inner))
 }
 
+#[cfg(test)]
 pub fn build_masque_tls_config(pkcs8_der: &[u8]) -> Result<ClientConfig, String> {
+    build_masque_tls_config_for_endpoint(pkcs8_der, None)
+}
+
+pub fn build_masque_tls_config_for_endpoint(
+    pkcs8_der: &[u8],
+    endpoint_label: Option<String>,
+) -> Result<ClientConfig, String> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let cert_der = build_self_signed_p256_cert(pkcs8_der)?;
     let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(pkcs8_der.to_vec()));
-    let verifier = crate::tls_verify::SoftChainCertVerifier::new(
+    let verifier = crate::tls_verify::SoftChainCertVerifier::new_with_endpoint(
         "warp_h2",
         MASQUE_PINNED_SPKI_SHA256,
+        endpoint_label,
     );
     let mut cfg = ClientConfig::builder()
         .dangerous()
@@ -613,7 +622,8 @@ pub async fn connect_masque_h2(
         Box::new(client_io)
     };
 
-    let tls_cfg = build_masque_tls_config(&account.pkcs8_der)?;
+    let tls_cfg =
+        build_masque_tls_config_for_endpoint(&account.pkcs8_der, Some(remote.to_string()))?;
     let connector = TlsConnector::from(Arc::new(tls_cfg));
     let server_name =
         ServerName::try_from(sni.to_string()).map_err(|e| format!("MASQUE SNI: {e}"))?;

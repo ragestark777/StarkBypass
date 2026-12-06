@@ -1010,6 +1010,7 @@ fn build_diagnostics_text(state: &AppState) -> String {
             snap.warp.rx_bytes, snap.warp.tx_bytes, snap.warp.dedup_tx_bytes
         ),
         state.warp.telemetry_summary().format_line(&yt_route_pref),
+        crate::tls_verify::format_spki_diagnostics_line(),
         format!(
             "TUN Counters: RX={} bytes ({} B/s), TX={} bytes ({} B/s)",
             snap.rx_total, snap.rx_bytes_per_sec, snap.tx_total, snap.tx_bytes_per_sec

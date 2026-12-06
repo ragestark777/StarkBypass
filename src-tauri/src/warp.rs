@@ -254,6 +254,10 @@ pub struct WarpManager {
     active_masque_ips: Arc<Mutex<HashMap<u64, Ipv4Addr>>>,
     bad_masque_snis: Mutex<HashMap<(String, String), Instant>>,
     combo_memory: Mutex<MasqueComboMemory>,
+    rx_closed_tracker: Mutex<RxClosedLifetimeTracker>,
+    proactive_rotations_in_flight: Arc<AtomicUsize>,
+    proactive_last_started_at: Mutex<Option<Instant>>,
+    proactive_backoff_secs: AtomicU64,
     masque_res_seq: AtomicU64,
     prefer_masque_h2: AtomicBool,
     udp_low_byte_stalls: AtomicU32,
@@ -303,6 +307,10 @@ impl WarpManager {
             active_masque_ips: Arc::new(Mutex::new(HashMap::new())),
             bad_masque_snis: Mutex::new(HashMap::new()),
             combo_memory: Mutex::new(MasqueComboMemory::new()),
+            rx_closed_tracker: Mutex::new(RxClosedLifetimeTracker::new()),
+            proactive_rotations_in_flight: Arc::new(AtomicUsize::new(0)),
+            proactive_last_started_at: Mutex::new(None),
+            proactive_backoff_secs: AtomicU64::new(PROACTIVE_ROTATE_MIN_COOLDOWN_SECS),
             masque_res_seq: AtomicU64::new(1),
             prefer_masque_h2: AtomicBool::new(false),
             udp_low_byte_stalls: AtomicU32::new(0),
@@ -364,6 +372,11 @@ impl WarpManager {
     #[cfg_attr(not(unix), allow(dead_code))]
     pub fn is_enabled(&self) -> bool {
         self.enabled.load(Ordering::Relaxed)
+    }
+
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub fn is_running(&self) -> bool {
+        self.running.load(Ordering::SeqCst)
     }
 
     pub fn is_discord_enabled(&self) -> bool {
@@ -859,6 +872,9 @@ impl WarpManager {
                 .await
                 .is_err()
             {
+                if !self.is_running() {
+                    return Err("WARP stopped".to_string());
+                }
                 worker.recent_failures.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
@@ -871,10 +887,16 @@ impl WarpManager {
                     return Ok(stream);
                 }
                 Ok(Ok(Err(e))) => {
+                    if !self.is_running() {
+                        return Err("WARP stopped".to_string());
+                    }
                     worker.recent_failures.fetch_add(1, Ordering::Relaxed);
                     last_err = format!("{}: {e}", worker.id);
                 }
                 Ok(Err(_)) => {
+                    if !self.is_running() {
+                        return Err("WARP stopped".to_string());
+                    }
                     worker.recent_failures.fetch_add(1, Ordering::Relaxed);
                     last_err = format!("{}: connect canceled", worker.id);
                 }
@@ -1121,6 +1143,55 @@ impl WarpManager {
             .remove(&(network_key.to_string(), sni.to_string()));
     }
 
+    fn ensure_combo_memory_loaded(&self, network_key: &str) {
+        let already_loaded = self
+            .combo_memory
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_network_loaded(network_key);
+        if already_loaded {
+            return;
+        }
+        let rows = self
+            .db
+            .load_masque_combo_stats(network_key, MASQUE_COMBO_MAX_ENTRIES_PER_NET)
+            .unwrap_or_default();
+        self.combo_memory
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .load_network_records(network_key, rows);
+    }
+
+    fn record_combo_outcome(
+        &self,
+        network_key: &str,
+        endpoint: (Ipv4Addr, u16),
+        sni: &str,
+        useful_tcp_rx: u64,
+        uptime_secs: u64,
+        reason: &str,
+    ) {
+        self.ensure_combo_memory_loaded(network_key);
+        let to_persist = self
+            .combo_memory
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_outcome(
+                network_key,
+                endpoint,
+                sni,
+                useful_tcp_rx,
+                uptime_secs,
+                reason,
+                current_unix_secs(),
+            );
+        if let Some(rec) = to_persist {
+            let _ = self
+                .db
+                .upsert_masque_combo_stat(&rec, MASQUE_COMBO_MAX_ENTRIES_PER_NET);
+        }
+    }
+
     fn order_masque_snis_with_cooldown(
         &self,
         network_key: &str,
@@ -1183,11 +1254,19 @@ impl WarpManager {
             }
         }
         let sni_list = self.order_masque_snis_with_cooldown(network_key, sni_list, Instant::now());
+        self.ensure_combo_memory_loaded(network_key);
+        let explore_roll: u8 = rand::thread_rng().gen_range(0..100);
         let sni_list = self
             .combo_memory
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .best_sni_order(network_key, sni_list, MASQUE_H2_ENDPOINTS, Instant::now());
+            .best_sni_order_with_exploration(
+                network_key,
+                sni_list,
+                MASQUE_H2_ENDPOINTS,
+                current_unix_secs(),
+                explore_roll,
+            );
 
         // Pass 1: primary 162.159.198.x endpoints (2 attempts for verified/cached SNI, 1 for unverified
         // candidates so dead SNIs fail over in ~6s instead of 18s). Also picks up any SNI newly verified
@@ -1241,7 +1320,7 @@ impl WarpManager {
                                 &sni,
                                 ep_pool,
                                 &tried_eps,
-                                Instant::now(),
+                                current_unix_secs(),
                             )
                             .or(if use_reserve { None } else { saved_ep });
                         let Some(((ip, port), edge_guard)) = reserve_next_masque_endpoint(
@@ -1314,6 +1393,14 @@ impl WarpManager {
                                                     ),
                                                 );
                                                 self.mark_masque_sni_bad(network_key, &sni);
+                                                self.record_combo_outcome(
+                                                    network_key,
+                                                    (ip, port),
+                                                    &sni,
+                                                    0,
+                                                    0,
+                                                    "verify_stalled",
+                                                );
                                                 sni_capped = true;
                                                 break;
                                             }
@@ -1475,6 +1562,8 @@ impl WarpManager {
 
             let (conn_tx, conn_rx) = mpsc::channel::<ConnectReq>(128);
             slot.set_active(label, conn_tx);
+            self.proactive_backoff_secs
+                .store(PROACTIVE_ROTATE_MIN_COOLDOWN_SECS, Ordering::Relaxed);
             self.refresh_summary_state();
 
             let outcome = self
@@ -1498,27 +1587,27 @@ impl WarpManager {
             drop(_edge_guard);
             self.refresh_summary_state();
 
+            if outcome.reason == "tx_without_rx" {
+                self.dead_tx_without_rx.fetch_add(1, Ordering::Relaxed);
+            } else if outcome.reason == "zero_rx_resets" {
+                self.dead_zero_rx_resets.fetch_add(1, Ordering::Relaxed);
+            } else if outcome.reason == "rx_closed"
+                && outcome.tx_bytes > 0
+                && !*shutdown_rx.borrow()
             {
-                let mut mem = self.combo_memory.lock().unwrap_or_else(|e| e.into_inner());
-                let now_combo = Instant::now();
-                if outcome.useful_rx_bytes >= MASQUE_COMBO_GOOD_TCP_RX_MIN_BYTES {
-                    mem.record_good_rx(
-                        &network_key,
-                        used_ep,
-                        &used_sni,
-                        outcome.useful_rx_bytes,
-                        now_combo,
-                    );
-                }
-                if matches!(outcome.reason, "zero_rx_resets" | "tx_without_rx") {
-                    if outcome.reason == "tx_without_rx" {
-                        self.dead_tx_without_rx.fetch_add(1, Ordering::Relaxed);
-                    } else {
-                        self.dead_zero_rx_resets.fetch_add(1, Ordering::Relaxed);
-                    }
-                    mem.record_failure(&network_key, used_ep, &used_sni, outcome.reason, now_combo);
-                }
+                self.rx_closed_tracker
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .record_rx_closed(&network_key, outcome.uptime);
             }
+            self.record_combo_outcome(
+                &network_key,
+                used_ep,
+                &used_sni,
+                outcome.useful_rx_bytes,
+                outcome.uptime.as_secs(),
+                outcome.reason,
+            );
 
             if !outcome.stalled || *shutdown_rx.borrow() || !self.enabled.load(Ordering::Relaxed) {
                 if let Some(h) = outcome.replacement_handle {
@@ -1532,7 +1621,9 @@ impl WarpManager {
             } else {
                 ep_offset = ep_offset.wrapping_add(1);
             }
-            if outcome.reason == "tx_without_rx" || outcome.uptime < Duration::from_secs(15) {
+            if outcome.reason == "proactive_rotate" {
+                consecutive_fast_rotations = 0;
+            } else if outcome.reason == "tx_without_rx" || outcome.uptime < Duration::from_secs(15) {
                 consecutive_fast_rotations = consecutive_fast_rotations.saturating_add(1).min(6);
             } else {
                 consecutive_fast_rotations = 0;
@@ -2113,6 +2204,7 @@ impl WarpManager {
         let mut draining = false;
         let mut drain_deadline: Option<Instant> = None;
         let mut replacement_handle: Option<tokio::task::JoinHandle<MasqueConnectAttempt>> = None;
+        let mut _proactive_guard: Option<ProactiveSlotGuard> = None;
 
         let mut poll_tick = tokio::time::interval(Duration::from_millis(5));
         poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -2376,6 +2468,58 @@ impl WarpManager {
                     throttle_win_rx_start = useful_rx_bytes;
                     throttle_win_tx_start = total_tx_bytes;
                     throttle_win_zero_rx_resets = 0;
+                }
+            }
+
+            if health == MasqueHealthDecision::Healthy {
+                let uptime = loop_started_at.elapsed();
+                let threshold = self
+                    .rx_closed_tracker
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .proactive_rotate_threshold(&network_key);
+                let since_last = self
+                    .proactive_last_started_at
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .map(|t| t.elapsed());
+                let backoff =
+                    Duration::from_secs(self.proactive_backoff_secs.load(Ordering::Relaxed));
+                let in_flight = self.proactive_rotations_in_flight.load(Ordering::Relaxed);
+                if should_trigger_proactive_rotation(
+                    uptime,
+                    threshold,
+                    self.has_other_healthy_h2(&slot.id),
+                    in_flight,
+                    since_last,
+                    backoff,
+                ) {
+                    if let Some(guard) = ProactiveSlotGuard::try_acquire(
+                        &self.proactive_rotations_in_flight,
+                        PROACTIVE_ROTATE_MAX_CONCURRENT,
+                    ) {
+                        *self
+                            .proactive_last_started_at
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+                        let next_backoff = (backoff.as_secs().saturating_mul(2))
+                            .clamp(PROACTIVE_ROTATE_MIN_COOLDOWN_SECS, PROACTIVE_ROTATE_MAX_BACKOFF_SECS);
+                        self.proactive_backoff_secs
+                            .store(next_backoff, Ordering::Relaxed);
+                        _proactive_guard = Some(guard);
+                        diagnostics::record(
+                            "INFO",
+                            "warp_h2",
+                            format!(
+                                "[{}] proactive make-before-break rotation at {}s (learned rx_closed threshold={}s, sni={})",
+                                slot.id,
+                                uptime.as_secs(),
+                                threshold.map(|d| d.as_secs()).unwrap_or(0),
+                                tun.sni,
+                            ),
+                        );
+                        health = MasqueHealthDecision::Rotate("proactive_rotate");
+                    }
                 }
             }
 
@@ -2793,13 +2937,15 @@ fn build_masque_liveness_probe_pkt(src_ipv4: Ipv4Addr) -> Vec<u8> {
     )
 }
 
-/// Per-network memory of working and penalized `(endpoint, sni)` pairs.
+/// Per-network memory of working and penalized `(endpoint, sni)` pairs (persisted to SQLite with throttling).
 const MASQUE_COMBO_GOOD_TCP_RX_MIN_BYTES: u64 = 32 * 1024;
 const MASQUE_COMBO_PENALTY_STEP: u32 = 100;
 const MASQUE_COMBO_PENALTY_MAX: u32 = 600;
 const MASQUE_COMBO_PENALTY_DECAY_PER_SEC: u32 = 1;
 const MASQUE_COMBO_MAX_ENTRIES_PER_NET: usize = 64;
 const MASQUE_COMBO_MAX_NETWORKS: usize = 16;
+const MASQUE_COMBO_DB_WRITE_MIN_INTERVAL_SECS: u64 = 10;
+const MASQUE_COMBO_EXPLORE_THRESHOLD: u8 = 20;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct MasqueComboKey {
@@ -2810,30 +2956,96 @@ struct MasqueComboKey {
 #[derive(Debug, Clone)]
 struct MasqueComboStats {
     good_rx_count: u32,
-    last_good_rx_bytes: u64,
+    best_rx_bytes: u64,
+    best_uptime_secs: u64,
     penalty: u32,
-    penalty_updated_at: Instant,
-    last_touched_at: Instant,
+    last_reason: String,
+    penalty_updated_unix: u64,
+    last_touched_unix: u64,
+    last_persisted_unix: u64,
 }
 
 impl MasqueComboStats {
-    fn effective_penalty(&self, now: Instant) -> u32 {
-        let elapsed_secs = now.saturating_duration_since(self.penalty_updated_at).as_secs();
+    fn effective_penalty(&self, now_unix: u64) -> u32 {
+        let elapsed_secs = now_unix.saturating_sub(self.penalty_updated_unix);
         let decay = (elapsed_secs.min(u32::MAX as u64) as u32)
             .saturating_mul(MASQUE_COMBO_PENALTY_DECAY_PER_SEC);
         self.penalty.saturating_sub(decay)
     }
 }
 
+/// Pure scoring function for an `(endpoint, sni)` pair at `now_unix`:
+/// - Rewards high TCP RX (`best_rx_bytes`), long lifetime (`best_uptime_secs`), and repeated good runs
+/// - Penalizes `throttled`, `tx_without_rx`, `zero_rx_resets`, `verify_stalled` with time-decaying penalty
+/// - Unknown pairs have neutral score `0`.
+fn compute_combo_score(stats: &MasqueComboStats, now_unix: u64) -> i64 {
+    let rx_bonus = (stats.best_rx_bytes / 65_536).min(200) as i64;
+    let uptime_bonus = (stats.best_uptime_secs / 5).min(60) as i64;
+    let count_bonus = (stats.good_rx_count.saturating_mul(15)).min(90) as i64;
+    let penalty_cost = (stats.effective_penalty(now_unix) as i64).saturating_mul(2);
+    rx_bonus + uptime_bonus + count_bonus - penalty_cost
+}
+
+fn is_penalized_combo_reason(reason: &str) -> bool {
+    matches!(
+        reason,
+        "throttled" | "tx_without_rx" | "zero_rx_resets" | "verify_stalled"
+    )
+}
+
 #[derive(Debug, Default)]
 struct MasqueComboMemory {
     by_network: HashMap<String, HashMap<MasqueComboKey, MasqueComboStats>>,
+    loaded_networks: HashSet<String>,
 }
 
 impl MasqueComboMemory {
     fn new() -> Self {
         Self {
             by_network: HashMap::new(),
+            loaded_networks: HashSet::new(),
+        }
+    }
+
+    fn is_network_loaded(&self, network_key: &str) -> bool {
+        self.loaded_networks.contains(network_key)
+    }
+
+    fn load_network_records(
+        &mut self,
+        network_key: &str,
+        records: Vec<crate::db::MasqueComboRecord>,
+    ) {
+        self.loaded_networks.insert(network_key.to_string());
+        if records.is_empty() {
+            return;
+        }
+        let bucket = self.ensure_network_bucket(network_key);
+        for rec in records {
+            let Ok(sa) = rec.endpoint.parse::<SocketAddrV4>() else {
+                continue;
+            };
+            let key = MasqueComboKey {
+                endpoint: (*sa.ip(), sa.port()),
+                sni: rec.sni,
+            };
+            if bucket.contains_key(&key) {
+                continue;
+            }
+            Self::evict_if_full(bucket);
+            bucket.insert(
+                key,
+                MasqueComboStats {
+                    good_rx_count: rec.good_rx_count,
+                    best_rx_bytes: rec.best_rx_bytes,
+                    best_uptime_secs: rec.best_uptime_secs,
+                    penalty: rec.penalty.min(MASQUE_COMBO_PENALTY_MAX),
+                    last_reason: rec.last_reason,
+                    penalty_updated_unix: rec.penalty_updated_unix,
+                    last_touched_unix: rec.last_touched_unix,
+                    last_persisted_unix: rec.last_touched_unix,
+                },
+            );
         }
     }
 
@@ -2847,10 +3059,11 @@ impl MasqueComboMemory {
             if let Some(oldest_net) = self
                 .by_network
                 .iter()
-                .min_by_key(|(_, m)| m.values().map(|v| v.last_touched_at).max())
+                .min_by_key(|(_, m)| m.values().map(|v| v.last_touched_unix).max())
                 .map(|(k, _)| k.clone())
             {
                 self.by_network.remove(&oldest_net);
+                self.loaded_networks.remove(&oldest_net);
             }
         }
         self.by_network.entry(network_key.to_string()).or_default()
@@ -2860,7 +3073,7 @@ impl MasqueComboMemory {
         if bucket.len() >= MASQUE_COMBO_MAX_ENTRIES_PER_NET {
             if let Some(oldest_key) = bucket
                 .iter()
-                .min_by_key(|(_, v)| v.last_touched_at)
+                .min_by_key(|(_, v)| v.last_touched_unix)
                 .map(|(k, _)| k.clone())
             {
                 bucket.remove(&oldest_key);
@@ -2868,54 +3081,26 @@ impl MasqueComboMemory {
         }
     }
 
-    /// Rewards an `(endpoint, sni)` pair once it actually carried >= 32 KiB of useful TCP RX.
-    fn record_good_rx(
+    /// Records the outcome of a worker or verify probe for `(endpoint, sni)`.
+    /// Returns `Some(MasqueComboRecord)` when the updated stat should be persisted to SQLite
+    /// (write-throttled per pair to `MASQUE_COMBO_DB_WRITE_MIN_INTERVAL_SECS`).
+    #[allow(clippy::too_many_arguments)]
+    fn record_outcome(
         &mut self,
         network_key: &str,
         endpoint: (Ipv4Addr, u16),
         sni: &str,
         useful_tcp_rx: u64,
-        now: Instant,
-    ) -> bool {
-        if useful_tcp_rx < MASQUE_COMBO_GOOD_TCP_RX_MIN_BYTES {
-            return false;
-        }
-        let bucket = self.ensure_network_bucket(network_key);
-        let key = MasqueComboKey {
-            endpoint,
-            sni: sni.to_string(),
-        };
-        if !bucket.contains_key(&key) {
-            Self::evict_if_full(bucket);
-        }
-        let entry = bucket.entry(key).or_insert(MasqueComboStats {
-            good_rx_count: 0,
-            last_good_rx_bytes: 0,
-            penalty: 0,
-            penalty_updated_at: now,
-            last_touched_at: now,
-        });
-        let eff = entry.effective_penalty(now);
-        entry.good_rx_count = entry.good_rx_count.saturating_add(1);
-        entry.last_good_rx_bytes = useful_tcp_rx;
-        entry.penalty = eff / 2;
-        entry.penalty_updated_at = now;
-        entry.last_touched_at = now;
-        true
-    }
-
-    /// Penalizes an `(endpoint, sni)` pair for `zero_rx_resets` or `tx_without_rx` failures.
-    fn record_failure(
-        &mut self,
-        network_key: &str,
-        endpoint: (Ipv4Addr, u16),
-        sni: &str,
+        uptime_secs: u64,
         reason: &str,
-        now: Instant,
-    ) -> bool {
-        if !matches!(reason, "zero_rx_resets" | "tx_without_rx") {
-            return false;
+        now_unix: u64,
+    ) -> Option<crate::db::MasqueComboRecord> {
+        let is_good = useful_tcp_rx >= MASQUE_COMBO_GOOD_TCP_RX_MIN_BYTES;
+        let is_bad = is_penalized_combo_reason(reason);
+        if !is_good && !is_bad {
+            return None;
         }
+
         let bucket = self.ensure_network_bucket(network_key);
         let key = MasqueComboKey {
             endpoint,
@@ -2926,59 +3111,84 @@ impl MasqueComboMemory {
         }
         let entry = bucket.entry(key).or_insert(MasqueComboStats {
             good_rx_count: 0,
-            last_good_rx_bytes: 0,
+            best_rx_bytes: 0,
+            best_uptime_secs: 0,
             penalty: 0,
-            penalty_updated_at: now,
-            last_touched_at: now,
+            last_reason: String::new(),
+            penalty_updated_unix: now_unix,
+            last_touched_unix: now_unix,
+            last_persisted_unix: 0,
         });
-        let eff = entry.effective_penalty(now);
-        entry.penalty = eff
-            .saturating_add(MASQUE_COMBO_PENALTY_STEP)
-            .min(MASQUE_COMBO_PENALTY_MAX);
-        entry.penalty_updated_at = now;
-        entry.last_touched_at = now;
-        true
+
+        let eff = entry.effective_penalty(now_unix);
+        if is_good {
+            entry.good_rx_count = entry.good_rx_count.saturating_add(1);
+            entry.best_rx_bytes = entry.best_rx_bytes.max(useful_tcp_rx);
+            entry.best_uptime_secs = entry.best_uptime_secs.max(uptime_secs);
+            entry.penalty = eff / 2;
+        }
+        if is_bad {
+            let base = if is_good { entry.penalty } else { eff };
+            entry.penalty = base
+                .saturating_add(MASQUE_COMBO_PENALTY_STEP)
+                .min(MASQUE_COMBO_PENALTY_MAX);
+        }
+        entry.last_reason = reason.to_string();
+        entry.penalty_updated_unix = now_unix;
+        entry.last_touched_unix = now_unix;
+
+        let should_persist = entry.last_persisted_unix == 0
+            || now_unix.saturating_sub(entry.last_persisted_unix)
+                >= MASQUE_COMBO_DB_WRITE_MIN_INTERVAL_SECS;
+        if should_persist {
+            entry.last_persisted_unix = now_unix;
+            Some(crate::db::MasqueComboRecord {
+                network_key: network_key.to_string(),
+                endpoint: format!("{}:{}", endpoint.0, endpoint.1),
+                sni: sni.to_string(),
+                good_rx_count: entry.good_rx_count,
+                best_rx_bytes: entry.best_rx_bytes,
+                best_uptime_secs: entry.best_uptime_secs,
+                penalty: entry.penalty,
+                last_reason: entry.last_reason.clone(),
+                penalty_updated_unix: entry.penalty_updated_unix,
+                last_touched_unix: entry.last_touched_unix,
+            })
+        } else {
+            None
+        }
     }
 
-    /// Returns a sortable rank `(tier, effective_penalty, neg_good_rx_count, age_rank)`
-    /// where smaller is better:
-    /// - tier 0: confirmed good TCP RX and 0 effective penalty
-    /// - tier 1: unknown / unpenalized (0 effective penalty)
-    /// - tier 2: currently penalized (sorted by lowest effective penalty, then oldest penalty)
-    fn pair_rank(
+    fn pair_score(
         bucket: Option<&HashMap<MasqueComboKey, MasqueComboStats>>,
         endpoint: (Ipv4Addr, u16),
         sni: &str,
-        now: Instant,
-    ) -> (u8, u32, u32, u64) {
+        now_unix: u64,
+    ) -> (i64, u64) {
         let Some(stats) = bucket.and_then(|b| {
             b.get(&MasqueComboKey {
                 endpoint,
                 sni: sni.to_string(),
             })
         }) else {
-            return (1, 0, u32::MAX, 0);
+            return (0, 0);
         };
-        let eff = stats.effective_penalty(now);
-        if eff == 0 && stats.good_rx_count > 0 {
-            (0, 0, u32::MAX.saturating_sub(stats.good_rx_count), 0)
-        } else if eff == 0 {
-            (1, 0, u32::MAX, 0)
-        } else {
-            // Older penalty gets a smaller sort key (inverted elapsed seconds)
-            let elapsed_secs = now
-                .saturating_duration_since(stats.penalty_updated_at)
-                .as_secs();
-            (2, eff, u32::MAX, u64::MAX.saturating_sub(elapsed_secs))
-        }
+        let score = compute_combo_score(stats, now_unix);
+        // Tie-breaker when all pairs are penalized: older penalty preferred (larger elapsed)
+        let elapsed = now_unix.saturating_sub(stats.penalty_updated_unix);
+        (score, elapsed)
     }
 
-    fn best_sni_order(
+    /// Sorts candidate SNIs by best `(endpoint, sni)` score descending.
+    /// When `explore_roll < MASQUE_COMBO_EXPLORE_THRESHOLD` (20%) and there are >= 2 candidates,
+    /// promotes the best non-penalized runner-up (or index 1) to slot 0 to avoid getting stuck on one pair.
+    fn best_sni_order_with_exploration(
         &self,
         network_key: &str,
         candidates: Vec<(String, String, bool)>,
         endpoints: &[(Ipv4Addr, u16)],
-        now: Instant,
+        now_unix: u64,
+        explore_roll: u8,
     ) -> Vec<(String, String, bool)> {
         let bucket = self.by_network.get(network_key);
         if bucket.is_none() || endpoints.is_empty() {
@@ -2988,15 +3198,31 @@ impl MasqueComboMemory {
             .into_iter()
             .enumerate()
             .map(|(idx, item)| {
-                let best_rank = endpoints
+                let best = endpoints
                     .iter()
-                    .map(|&ep| Self::pair_rank(bucket, ep, &item.0, now))
-                    .min()
-                    .unwrap_or((1, 0, u32::MAX, 0));
-                (idx, best_rank, item)
+                    .map(|&ep| Self::pair_score(bucket, ep, &item.0, now_unix))
+                    .max()
+                    .unwrap_or((0, 0));
+                (idx, best, item)
             })
             .collect();
-        indexed.sort_by_key(|(idx, rank, _)| (*rank, *idx));
+        // Sort by highest score desc, then oldest penalty elapsed desc, then original index asc
+        indexed.sort_by(|a, b| {
+            b.1 .0
+                .cmp(&a.1 .0)
+                .then_with(|| b.1 .1.cmp(&a.1 .1))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+
+        if explore_roll < MASQUE_COMBO_EXPLORE_THRESHOLD && indexed.len() >= 2 {
+            // Prefer exploring an unpenalized runner-up (score >= 0) in positions 1..=3 if available
+            let upper = indexed.len().min(4);
+            let pick = (1..upper)
+                .find(|&i| indexed[i].1 .0 >= 0)
+                .unwrap_or(1);
+            indexed.swap(0, pick);
+        }
+
         indexed.into_iter().map(|(_, _, item)| item).collect()
     }
 
@@ -3006,7 +3232,7 @@ impl MasqueComboMemory {
         sni: &str,
         endpoints: &[(Ipv4Addr, u16)],
         tried: &HashSet<(Ipv4Addr, u16)>,
-        now: Instant,
+        now_unix: u64,
     ) -> Option<(Ipv4Addr, u16)> {
         let bucket = self.by_network.get(network_key)?;
         endpoints
@@ -3014,9 +3240,130 @@ impl MasqueComboMemory {
             .copied()
             .enumerate()
             .filter(|(_, ep)| !tried.contains(ep))
-            .min_by_key(|(idx, ep)| (Self::pair_rank(Some(bucket), *ep, sni, now), *idx))
+            .max_by(|(idx_a, ep_a), (idx_b, ep_b)| {
+                let sa = Self::pair_score(Some(bucket), *ep_a, sni, now_unix);
+                let sb = Self::pair_score(Some(bucket), *ep_b, sni, now_unix);
+                sa.0.cmp(&sb.0)
+                    .then_with(|| sa.1.cmp(&sb.1))
+                    .then_with(|| idx_b.cmp(idx_a))
+            })
             .map(|(_, ep)| ep)
     }
+}
+
+/// Data-driven tracker for recurring `rx_closed` connection lifetime limits per network.
+/// Derives proactive make-before-break rotation threshold strictly from observed samples (no hardcoded ISP timeout).
+const RX_CLOSED_MIN_SAMPLES: usize = 3;
+const RX_CLOSED_MAX_SAMPLES: usize = 12;
+const RX_CLOSED_SAMPLE_MIN_SECS: u64 = 10;
+const RX_CLOSED_SAMPLE_MAX_SECS: u64 = 600;
+const RX_CLOSED_MAX_SPREAD_RATIO_PCT: u64 = 35;
+const PROACTIVE_ROTATE_LEAD_SECS: u64 = 5;
+const PROACTIVE_ROTATE_MIN_AGE_SECS: u64 = 8;
+const PROACTIVE_ROTATE_MAX_CONCURRENT: usize = 1;
+const PROACTIVE_ROTATE_MIN_COOLDOWN_SECS: u64 = 8;
+const PROACTIVE_ROTATE_MAX_BACKOFF_SECS: u64 = 60;
+
+#[derive(Debug, Default)]
+struct RxClosedLifetimeTracker {
+    by_network: HashMap<String, VecDeque<u64>>,
+}
+
+impl RxClosedLifetimeTracker {
+    fn new() -> Self {
+        Self {
+            by_network: HashMap::new(),
+        }
+    }
+
+    fn record_rx_closed(&mut self, network_key: &str, uptime: Duration) {
+        let secs = uptime.as_secs();
+        if !(RX_CLOSED_SAMPLE_MIN_SECS..=RX_CLOSED_SAMPLE_MAX_SECS).contains(&secs) {
+            return;
+        }
+        if !self.by_network.contains_key(network_key)
+            && self.by_network.len() >= MASQUE_COMBO_MAX_NETWORKS
+        {
+            if let Some(first_key) = self.by_network.keys().next().cloned() {
+                self.by_network.remove(&first_key);
+            }
+        }
+        let samples = self.by_network.entry(network_key.to_string()).or_default();
+        if samples.len() >= RX_CLOSED_MAX_SAMPLES {
+            samples.pop_front();
+        }
+        samples.push_back(secs);
+    }
+
+    /// Returns a proactive rotation threshold `(median - lead)` when >= 3 `rx_closed` samples
+    /// cluster consistently around a recurring connection lifetime limit.
+    fn proactive_rotate_threshold(&self, network_key: &str) -> Option<Duration> {
+        let samples = self.by_network.get(network_key)?;
+        if samples.len() < RX_CLOSED_MIN_SAMPLES {
+            return None;
+        }
+        let mut sorted: Vec<u64> = samples.iter().copied().collect();
+        sorted.sort_unstable();
+        let n = sorted.len();
+        let median = sorted[n / 2];
+        let p25 = sorted[n / 4];
+        let p75 = sorted[(3 * n) / 4];
+        let spread = p75.saturating_sub(p25);
+        if spread.saturating_mul(100) > median.saturating_mul(RX_CLOSED_MAX_SPREAD_RATIO_PCT) {
+            return None;
+        }
+        let target_secs = median
+            .saturating_sub(PROACTIVE_ROTATE_LEAD_SECS)
+            .max(PROACTIVE_ROTATE_MIN_AGE_SECS);
+        Some(Duration::from_secs(target_secs))
+    }
+}
+
+struct ProactiveSlotGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl ProactiveSlotGuard {
+    fn try_acquire(counter: &Arc<AtomicUsize>, max_concurrent: usize) -> Option<Self> {
+        let mut cur = counter.load(Ordering::SeqCst);
+        loop {
+            if cur >= max_concurrent {
+                return None;
+            }
+            match counter.compare_exchange(cur, cur + 1, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => {
+                    return Some(Self {
+                        counter: Arc::clone(counter),
+                    });
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+impl Drop for ProactiveSlotGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Pure decision function for proactive make-before-break rotation.
+fn should_trigger_proactive_rotation(
+    uptime: Duration,
+    threshold: Option<Duration>,
+    has_other_healthy: bool,
+    in_flight: usize,
+    since_last_proactive: Option<Duration>,
+    backoff: Duration,
+) -> bool {
+    let Some(th) = threshold else {
+        return false;
+    };
+    if uptime < th || !has_other_healthy || in_flight >= PROACTIVE_ROTATE_MAX_CONCURRENT {
+        return false;
+    }
+    since_last_proactive.is_none_or(|d| d >= backoff)
 }
 
 /// Window and minimum TX growth for fast dead-worker detection (`tx_without_rx`) on both Wi-Fi and cellular.
@@ -3201,6 +3548,9 @@ fn evaluate_masque_worker_throttle(
 }
 
 fn should_invalidate_masque_sni_cache(outcome: &LoopOutcome) -> bool {
+    if outcome.reason == "proactive_rotate" {
+        return false;
+    }
     if outcome.tx_bytes == 0 && outcome.reason == "rx_closed" {
         return false;
     }
@@ -5068,43 +5418,63 @@ mod tests {
     }
 
     #[test]
-    fn test_masque_combo_memory_rewards_tcp_rx_and_penalizes_failures() {
-        let t0 = Instant::now();
+    fn test_masque_combo_memory_rewards_high_rx_and_uptime_and_explores() {
+        let t0: u64 = 1_700_000_000;
         let mut mem = MasqueComboMemory::new();
         let ep_a = (Ipv4Addr::new(162, 159, 198, 2), 443);
         let ep_b = (Ipv4Addr::new(162, 159, 198, 3), 443);
         let eps = [ep_a, ep_b];
 
-        // Below 32 KiB threshold (e.g. tiny packets) must NOT reward a pair
-        assert!(!mem.record_good_rx("wifi_rtk", ep_a, "ozon.ru", 2_048, t0));
-        // >= 32 KiB real TCP RX rewards (ep_b, "apple.com")
-        assert!(mem.record_good_rx("wifi_rtk", ep_b, "apple.com", 64 * 1024, t0));
-        // Penalize (ep_a, "ozon.ru") and (ep_b, "ozon.ru") for zero_rx_resets / tx_without_rx
-        assert!(mem.record_failure("wifi_rtk", ep_a, "ozon.ru", "zero_rx_resets", t0));
-        assert!(mem.record_failure("wifi_rtk", ep_b, "ozon.ru", "tx_without_rx", t0));
+        // Tiny RX with benign reason must NOT reward
+        assert!(mem
+            .record_outcome("cell_mf", ep_a, "ozon.ru", 2_048, 5, "rx_closed", t0)
+            .is_none());
+        // apple.com carried 7.8 MB for 60s -> highest score
+        assert!(mem
+            .record_outcome("cell_mf", ep_b, "apple.com", 7_800_000, 60, "rx_closed", t0)
+            .is_some());
+        // google.com carried 1.2 MB for 28s -> good, but lower than apple.com
+        assert!(mem
+            .record_outcome("cell_mf", ep_a, "google.com", 1_200_000, 28, "rx_closed", t0)
+            .is_some());
+        // ozon.ru throttled / verify_stalled -> penalized
+        assert!(mem
+            .record_outcome("cell_mf", ep_a, "ozon.ru", 0, 12, "throttled", t0)
+            .is_some());
+        assert!(mem
+            .record_outcome("cell_mf", ep_b, "ozon.ru", 0, 3, "verify_stalled", t0)
+            .is_some());
 
         let cands = vec![
             ("ozon.ru".to_string(), "direct".to_string(), false),
             ("vk.com".to_string(), "direct".to_string(), false),
+            ("google.com".to_string(), "direct".to_string(), false),
             ("apple.com".to_string(), "direct".to_string(), false),
         ];
-        let ordered = mem.best_sni_order("wifi_rtk", cands, &eps, t0 + Duration::from_secs(5));
-        // Priority: confirmed good ("apple.com") > unknown ("vk.com") > penalized ("ozon.ru")
-        assert_eq!(ordered[0].0, "apple.com");
-        assert_eq!(ordered[1].0, "vk.com");
-        assert_eq!(ordered[2].0, "ozon.ru");
+        // Exploitation roll (>= 20): strict score order apple.com > google.com > vk.com (0) > ozon.ru (<0)
+        let exploit =
+            mem.best_sni_order_with_exploration("cell_mf", cands.clone(), &eps, t0 + 5, 50);
+        assert_eq!(exploit[0].0, "apple.com");
+        assert_eq!(exploit[1].0, "google.com");
+        assert_eq!(exploit[2].0, "vk.com");
+        assert_eq!(exploit[3].0, "ozon.ru");
         assert_eq!(
-            mem.best_endpoint_for_sni("wifi_rtk", "apple.com", &eps, &HashSet::new(), t0),
+            mem.best_endpoint_for_sni("cell_mf", "apple.com", &eps, &HashSet::new(), t0),
             Some(ep_b)
         );
+
+        // Exploration roll (< 20): promotes runner-up ("google.com") to slot 0 so we don't stick to one SNI
+        let explore = mem.best_sni_order_with_exploration("cell_mf", cands, &eps, t0 + 5, 5);
+        assert_eq!(explore[0].0, "google.com");
+        assert_eq!(explore[1].0, "apple.com");
     }
 
     #[test]
     fn test_masque_combo_memory_penalty_decays_over_time() {
-        let t0 = Instant::now();
+        let t0: u64 = 1_700_000_000;
         let mut mem = MasqueComboMemory::new();
         let ep = (Ipv4Addr::new(162, 159, 198, 2), 443);
-        mem.record_failure("wifi_rtk", ep, "ozon.ru", "tx_without_rx", t0);
+        mem.record_outcome("wifi_rtk", ep, "ozon.ru", 0, 5, "tx_without_rx", t0);
 
         let stats = mem
             .by_network
@@ -5117,51 +5487,87 @@ mod tests {
             })
             .expect("combo entry exists");
         assert_eq!(stats.effective_penalty(t0), MASQUE_COMBO_PENALTY_STEP);
-        assert_eq!(
-            stats.effective_penalty(t0 + Duration::from_secs(40)),
-            MASQUE_COMBO_PENALTY_STEP - 40
-        );
+        assert_eq!(stats.effective_penalty(t0 + 40), MASQUE_COMBO_PENALTY_STEP - 40);
+        assert!(compute_combo_score(stats, t0) < compute_combo_score(stats, t0 + 40));
         // After full decay window, penalty reaches 0 (not permanently banned)
-        assert_eq!(
-            stats.effective_penalty(t0 + Duration::from_secs(120)),
-            0
-        );
+        assert_eq!(stats.effective_penalty(t0 + 120), 0);
+        assert_eq!(compute_combo_score(stats, t0 + 120), 0);
     }
 
     #[test]
     fn test_masque_combo_memory_never_stalls_when_all_pairs_penalized() {
-        let t0 = Instant::now();
+        let t0: u64 = 1_700_000_000;
         let mut mem = MasqueComboMemory::new();
         let ep_a = (Ipv4Addr::new(162, 159, 198, 2), 443);
         let ep_b = (Ipv4Addr::new(162, 159, 198, 3), 443);
         let eps = [ep_a, ep_b];
 
-        // Penalize ALL pairs: "ozon.ru" gets penalized twice (200), "vk.com" once at t0 (100)
-        mem.record_failure("wifi_rtk", ep_a, "ozon.ru", "zero_rx_resets", t0);
-        mem.record_failure("wifi_rtk", ep_a, "ozon.ru", "tx_without_rx", t0 + Duration::from_secs(1));
-        mem.record_failure("wifi_rtk", ep_b, "ozon.ru", "zero_rx_resets", t0 + Duration::from_secs(2));
-        mem.record_failure("wifi_rtk", ep_b, "ozon.ru", "tx_without_rx", t0 + Duration::from_secs(3));
-        mem.record_failure("wifi_rtk", ep_a, "vk.com", "zero_rx_resets", t0);
-        mem.record_failure("wifi_rtk", ep_b, "vk.com", "zero_rx_resets", t0 + Duration::from_secs(5));
+        // Penalize ALL pairs: "ozon.ru" twice (200), "vk.com" once (100)
+        mem.record_outcome("wifi_rtk", ep_a, "ozon.ru", 0, 5, "zero_rx_resets", t0);
+        mem.record_outcome("wifi_rtk", ep_a, "ozon.ru", 0, 5, "tx_without_rx", t0 + 1);
+        mem.record_outcome("wifi_rtk", ep_b, "ozon.ru", 0, 5, "throttled", t0 + 2);
+        mem.record_outcome("wifi_rtk", ep_b, "ozon.ru", 0, 5, "verify_stalled", t0 + 3);
+        mem.record_outcome("wifi_rtk", ep_a, "vk.com", 0, 5, "zero_rx_resets", t0);
+        mem.record_outcome("wifi_rtk", ep_b, "vk.com", 0, 5, "zero_rx_resets", t0 + 5);
 
         let cands = vec![
             ("ozon.ru".to_string(), "direct".to_string(), false),
             ("vk.com".to_string(), "direct".to_string(), false),
         ];
-        let ordered = mem.best_sni_order("wifi_rtk", cands, &eps, t0 + Duration::from_secs(10));
-        // Never empty; least-penalized ("vk.com") comes first, and oldest endpoint (ep_a) is chosen
+        let ordered = mem.best_sni_order_with_exploration("wifi_rtk", cands, &eps, t0 + 10, 50);
         assert_eq!(ordered.len(), 2);
         assert_eq!(ordered[0].0, "vk.com");
         assert_eq!(
-            mem.best_endpoint_for_sni(
-                "wifi_rtk",
-                "vk.com",
-                &eps,
-                &HashSet::new(),
-                t0 + Duration::from_secs(10),
-            ),
+            mem.best_endpoint_for_sni("wifi_rtk", "vk.com", &eps, &HashSet::new(), t0 + 10),
             Some(ep_a)
         );
+    }
+
+    #[test]
+    fn test_masque_combo_memory_db_persistence_and_write_throttling() {
+        let t0: u64 = 1_700_000_000;
+        let db = Database::open_in_memory().expect("in-memory db");
+        let ep = (Ipv4Addr::new(162, 159, 198, 4), 443);
+
+        let mut mem = MasqueComboMemory::new();
+        // 1st update emits record for DB persistence
+        let rec1 = mem
+            .record_outcome("cell_mf", ep, "apple.com", 5_000_000, 45, "rx_closed", t0)
+            .expect("first write persists");
+        db.upsert_masque_combo_stat(&rec1, MASQUE_COMBO_MAX_ENTRIES_PER_NET)
+            .expect("upsert rec1");
+
+        // 2nd update within 10s throttle window is NOT written to DB
+        assert!(mem
+            .record_outcome("cell_mf", ep, "apple.com", 6_000_000, 50, "rx_closed", t0 + 3)
+            .is_none());
+
+        // 3rd update after >= 10s persists updated best_rx_bytes
+        let rec2 = mem
+            .record_outcome("cell_mf", ep, "apple.com", 7_800_000, 60, "rx_closed", t0 + 15)
+            .expect("write after throttle persists");
+        db.upsert_masque_combo_stat(&rec2, MASQUE_COMBO_MAX_ENTRIES_PER_NET)
+            .expect("upsert rec2");
+
+        // Reload into a brand-new MasqueComboMemory instance
+        let loaded_rows = db
+            .load_masque_combo_stats("cell_mf", MASQUE_COMBO_MAX_ENTRIES_PER_NET)
+            .expect("load rows");
+        let mut mem2 = MasqueComboMemory::new();
+        mem2.load_network_records("cell_mf", loaded_rows);
+        let reloaded = mem2
+            .by_network
+            .get("cell_mf")
+            .and_then(|b| {
+                b.get(&MasqueComboKey {
+                    endpoint: ep,
+                    sni: "apple.com".to_string(),
+                })
+            })
+            .expect("reloaded entry");
+        assert_eq!(reloaded.best_rx_bytes, 7_800_000);
+        assert_eq!(reloaded.best_uptime_secs, 60);
+        assert_eq!(reloaded.good_rx_count, 3);
     }
 
     #[test]
@@ -5202,20 +5608,14 @@ mod tests {
 
     #[test]
     fn test_masque_combo_memory_enforces_entry_and_network_caps() {
-        let t0 = Instant::now();
+        let t0: u64 = 1_700_000_000;
         let mut mem = MasqueComboMemory::new();
 
         // Insert more than MASQUE_COMBO_MAX_ENTRIES_PER_NET (64) entries in one network
         for i in 0..(MASQUE_COMBO_MAX_ENTRIES_PER_NET + 20) {
             let ep = (Ipv4Addr::new(162, 159, 198, (i % 250) as u8), 443);
             let sni = format!("sni-{i}.example");
-            mem.record_failure(
-                "wifi_cap",
-                ep,
-                &sni,
-                "tx_without_rx",
-                t0 + Duration::from_secs(i as u64),
-            );
+            mem.record_outcome("wifi_cap", ep, &sni, 0, 5, "tx_without_rx", t0 + i as u64);
         }
         assert!(
             mem.by_network
@@ -5228,14 +5628,109 @@ mod tests {
         // Insert more than MASQUE_COMBO_MAX_NETWORKS (16) distinct networks
         for n in 0..(MASQUE_COMBO_MAX_NETWORKS + 8) {
             let net = format!("net_{n}");
-            mem.record_failure(
+            mem.record_outcome(
                 &net,
                 (Ipv4Addr::new(162, 159, 198, 2), 443),
                 "ozon.ru",
+                0,
+                5,
                 "zero_rx_resets",
-                t0 + Duration::from_secs(100 + n as u64),
+                t0 + 100 + n as u64,
             );
         }
         assert!(mem.by_network.len() <= MASQUE_COMBO_MAX_NETWORKS);
+    }
+
+    #[test]
+    fn test_rx_closed_lifetime_tracker_derives_threshold_from_data() {
+        let mut tracker = RxClosedLifetimeTracker::new();
+
+        // Fewer than 3 samples -> no proactive rotation
+        tracker.record_rx_closed("cell_mf", Duration::from_secs(28));
+        tracker.record_rx_closed("cell_mf", Duration::from_secs(27));
+        assert_eq!(tracker.proactive_rotate_threshold("cell_mf"), None);
+
+        // 3rd clustered sample around 28s -> derived threshold = 28 - 5 = 23s (not hardcoded)
+        tracker.record_rx_closed("cell_mf", Duration::from_secs(29));
+        assert_eq!(
+            tracker.proactive_rotate_threshold("cell_mf"),
+            Some(Duration::from_secs(23))
+        );
+
+        // Another network with ~60s ISP limit derives 55s dynamically
+        tracker.record_rx_closed("wifi_other", Duration::from_secs(59));
+        tracker.record_rx_closed("wifi_other", Duration::from_secs(60));
+        tracker.record_rx_closed("wifi_other", Duration::from_secs(61));
+        assert_eq!(
+            tracker.proactive_rotate_threshold("wifi_other"),
+            Some(Duration::from_secs(55))
+        );
+
+        // High scatter (random disconnects) must NOT trigger proactive rotation
+        tracker.record_rx_closed("wifi_noisy", Duration::from_secs(12));
+        tracker.record_rx_closed("wifi_noisy", Duration::from_secs(45));
+        tracker.record_rx_closed("wifi_noisy", Duration::from_secs(180));
+        assert_eq!(tracker.proactive_rotate_threshold("wifi_noisy"), None);
+    }
+
+    #[test]
+    fn test_proactive_rotation_concurrency_limit_and_backoff() {
+        let th = Some(Duration::from_secs(23));
+        let backoff = Duration::from_secs(8);
+
+        // Below threshold -> false
+        assert!(!should_trigger_proactive_rotation(
+            Duration::from_secs(20),
+            th,
+            true,
+            0,
+            None,
+            backoff
+        ));
+        // No other healthy sibling -> false (never drop pool to 0)
+        assert!(!should_trigger_proactive_rotation(
+            Duration::from_secs(24),
+            th,
+            false,
+            0,
+            None,
+            backoff
+        ));
+        // Another proactive replacement already in flight -> false
+        assert!(!should_trigger_proactive_rotation(
+            Duration::from_secs(24),
+            th,
+            true,
+            1,
+            None,
+            backoff
+        ));
+        // Within backoff cooldown -> false
+        assert!(!should_trigger_proactive_rotation(
+            Duration::from_secs(24),
+            th,
+            true,
+            0,
+            Some(Duration::from_secs(4)),
+            backoff
+        ));
+        // All conditions met -> true
+        assert!(should_trigger_proactive_rotation(
+            Duration::from_secs(24),
+            th,
+            true,
+            0,
+            Some(Duration::from_secs(8)),
+            backoff
+        ));
+
+        // RAII ProactiveSlotGuard enforces max_concurrent=1 and releases on drop
+        let counter = Arc::new(AtomicUsize::new(0));
+        let g1 = ProactiveSlotGuard::try_acquire(&counter, 1);
+        assert!(g1.is_some());
+        assert!(ProactiveSlotGuard::try_acquire(&counter, 1).is_none());
+        drop(g1);
+        assert_eq!(counter.load(Ordering::SeqCst), 0);
+        assert!(ProactiveSlotGuard::try_acquire(&counter, 1).is_some());
     }
 }
