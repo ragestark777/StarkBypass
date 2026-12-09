@@ -1,4 +1,4 @@
-export const APP_VERSION = '0.1.2';
+export const APP_VERSION = '0.1.3';
 
 export const appState = {
   status: {
@@ -53,7 +53,27 @@ export const appState = {
       txBytes: 0,
       dedupTxBytes: 0,
     },
+    byedpi: {
+      state: 'stopped',
+      running: false,
+      version: 'v0.17.3',
+      restartCount: 0,
+      tunLoopPackets: 0,
+      flowsRouted: 0,
+      flowsFallback: 0,
+      localOnlyFailedFlows: 0,
+      activeYtRoute: 'byedpi',
+      lastYtSwitchReason: 'initial',
+      lastError: null,
+    },
+    localOnly: false,
     lastError: null,
+  },
+  byedpiConfig: {
+    loaded: false,
+    params: '',
+    defaultParams: '',
+    presets: [],
   },
   hybridTest: { testing: false, ok: null, message: '' },
   tgTest: { testing: false, ok: null, message: '' },

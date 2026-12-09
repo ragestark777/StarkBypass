@@ -114,7 +114,7 @@ pub fn find_tls_sni_range(buf: &[u8]) -> Option<(usize, usize)> {
             let name_len = u16::from_be_bytes([buf[pos + 3], buf[pos + 4]]) as usize;
             let name_start = pos + 5;
             let name_end = name_start + name_len;
-            if name_type == 0 && name_end <= pos + ext_len {
+            if name_type == 0 && name_len > 0 && name_end <= pos + ext_len {
                 return Some((name_start, name_end));
             }
         }
@@ -359,4 +359,28 @@ pub async fn send_initial_payload(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_find_tls_sni_range_rejects_empty_sni_name() {
+        // Minimal TLS ClientHello with SNI extension (0x0000) containing a 0-length host_name
+        let mut ch = vec![
+            0x16, 0x03, 0x01, 0x00, 0x35, // TLS record header
+            0x01, 0x00, 0x00, 0x31, // Handshake ClientHello
+            0x03, 0x03, // Client version
+        ];
+        ch.extend_from_slice(&[0u8; 32]); // Random
+        ch.push(0); // Session ID len = 0
+        ch.extend_from_slice(&[0x00, 0x02, 0x13, 0x01]); // Cipher suites
+        ch.extend_from_slice(&[0x01, 0x00]); // Compression
+        ch.extend_from_slice(&[0x00, 0x09]); // Extensions len = 9
+        ch.extend_from_slice(&[0x00, 0x00, 0x00, 0x05]); // SNI ext, len = 5
+        ch.extend_from_slice(&[0x00, 0x03, 0x00, 0x00, 0x00]); // list_len=3, type=0, name_len=0
+
+        assert_eq!(find_tls_sni_range(&ch), None);
+    }
 }

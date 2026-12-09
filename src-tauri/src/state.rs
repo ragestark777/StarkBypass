@@ -1,8 +1,9 @@
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use tokio::sync::watch;
 
+use crate::byedpi::{ByeDpiManager, ByeDpiStatus, DEFAULT_CIADPI_PARAMS};
 use crate::db::Database;
 use crate::doh_resolver::DohResolver;
 use crate::tg_ws_proxy::{self, TgProxyConfig, TgProxyManager, TgProxyStatus};
@@ -124,6 +125,8 @@ pub struct StatusSnapshot {
     pub hybrid_config: HybridConfig,
     pub tg_proxy: TgProxyStatus,
     pub warp: WarpStatus,
+    pub byedpi: ByeDpiStatus,
+    pub local_only: bool,
     pub last_error: Option<String>,
 }
 
@@ -142,12 +145,14 @@ pub struct AppState {
     pub active_strategy: RwLock<DpiStrategy>,
     pub network: RwLock<NetworkContext>,
     pub youtube_route_pref: RwLock<String>,
+    pub local_only: AtomicBool,
     pub doh_url: RwLock<String>,
     pub doh_resolver: Arc<DohResolver>,
     pub split_tunnel_mode: RwLock<String>,
     pub hybrid_config: RwLock<HybridConfig>,
     pub tg_proxy: Arc<TgProxyManager>,
     pub warp: Arc<WarpManager>,
+    pub byedpi: Arc<ByeDpiManager>,
     pub shutdown_tx: Mutex<Option<watch::Sender<bool>>>,
 }
 
@@ -268,13 +273,28 @@ impl AppState {
             doh_resolver.clone(),
         ));
 
+        let byedpi_params = db
+            .get_setting("byedpi_params")
+            .ok()
+            .flatten()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_CIADPI_PARAMS.to_string());
+        let byedpi = Arc::new(ByeDpiManager::new(byedpi_params));
+
+        let local_only = db
+            .get_setting("local_only")
+            .ok()
+            .flatten()
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+
         let default_net = NetworkContext::default();
         let initial_yt_route = db
             .get_network_youtube_route(&default_net.network_key)
             .ok()
             .flatten()
-            .filter(|v| v == "local_dpi" || v == "warp")
-            .unwrap_or_else(|| "warp".to_string());
+            .filter(|v| matches!(v.as_str(), "byedpi" | "local_dpi" | "warp"))
+            .unwrap_or_else(|| "byedpi".to_string());
 
         Self {
             db,
@@ -290,14 +310,28 @@ impl AppState {
             active_strategy: RwLock::new(initial_strategy),
             network: RwLock::new(default_net),
             youtube_route_pref: RwLock::new(initial_yt_route),
+            local_only: AtomicBool::new(local_only),
             doh_resolver,
             doh_url: RwLock::new(doh_url),
             split_tunnel_mode: RwLock::new(split_mode),
             hybrid_config: RwLock::new(hybrid_config),
             tg_proxy,
             warp,
+            byedpi,
             shutdown_tx: Mutex::new(None),
         }
+    }
+
+    pub fn is_local_only(&self) -> bool {
+        self.local_only.load(Ordering::Relaxed)
+    }
+
+    #[allow(dead_code)]
+    pub fn set_local_only(&self, enabled: bool) {
+        self.local_only.store(enabled, Ordering::Relaxed);
+        let _ = self
+            .db
+            .set_setting("local_only", if enabled { "1" } else { "0" });
     }
 
     pub fn snapshot(&self) -> StatusSnapshot {
@@ -309,6 +343,8 @@ impl AppState {
         let hybrid_config = self.hybrid_config.read().unwrap_or_else(|e| e.into_inner()).clone();
         let tg_proxy = self.tg_proxy.status();
         let warp = self.warp.status_for_network(&net.network_key);
+        let byedpi = self.byedpi.status();
+        let local_only = self.is_local_only();
         let last_error = self.last_error.read().unwrap_or_else(|e| e.into_inner()).clone();
 
         StatusSnapshot {
@@ -329,6 +365,8 @@ impl AppState {
             hybrid_config,
             tg_proxy,
             warp,
+            byedpi,
+            local_only,
             last_error,
         }
     }

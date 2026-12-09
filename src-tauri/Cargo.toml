@@ -1,6 +1,6 @@
 [package]
 name = "stark-bypass"
-version = "0.1.2"
+version = "0.1.3"
 description = "Local Android DPI circumvention app with automatic strategy tuning"
 authors = ["STARK"]
 edition = "2021"
@@ -16,7 +16,7 @@ tauri-build = { version = "2", features = [] }
 tauri = { version = "2", features = [] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros", "process"] }
 smoltcp = { version = "0.12", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "socket-tcp", "socket-tcp-cubic", "socket-udp"] }
 libc = "0.2"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "json"] }

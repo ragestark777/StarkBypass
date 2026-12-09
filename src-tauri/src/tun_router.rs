@@ -131,6 +131,8 @@ pub fn stop_engine(state: &AppState) {
     state.warp.stop();
     state.warp.set_runtime_handle(None);
     state.warp.set_yt_fallback_gate_active(false);
+    state.byedpi.stop();
+    state.byedpi.set_runtime_handle(None);
     state.tun_fd.store(-1, std::sync::atomic::Ordering::SeqCst);
     state.rx_speed.store(0, std::sync::atomic::Ordering::Relaxed);
     state.tx_speed.store(0, std::sync::atomic::Ordering::Relaxed);
@@ -477,11 +479,15 @@ mod unix_tun {
         my_gen: u64,
         mut shutdown_rx: watch::Receiver<bool>,
     ) -> Result<(), String> {
-        // Set TUN fd to non-blocking for AsyncFd
+        // Set TUN fd to non-blocking + FD_CLOEXEC so child processes (ciadpi) never inherit /dev/tun
         unsafe {
             let flags = libc::fcntl(tun_fd, libc::F_GETFL);
             if flags >= 0 {
                 libc::fcntl(tun_fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+            }
+            let fd_flags = libc::fcntl(tun_fd, libc::F_GETFD);
+            if fd_flags >= 0 {
+                libc::fcntl(tun_fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC);
             }
         }
         let tun_file = unsafe { File::from_raw_fd(tun_fd) };
@@ -626,6 +632,11 @@ mod unix_tun {
             YT_FALLBACK_RECOVERY_HOLD,
             YT_FALLBACK_DOUBLE_ZERO_RX_THRESHOLD,
         )));
+        let yt_chain_gate = Arc::new(Mutex::new(YoutubeChainGate::new(
+            YT_FALLBACK_MIN_HOLD,
+            YT_FALLBACK_RECOVERY_HOLD,
+            YT_FALLBACK_DOUBLE_ZERO_RX_THRESHOLD,
+        )));
 
         if *shutdown_rx.borrow() || state.engine_gen.load(Ordering::SeqCst) != my_gen {
             drop(tun_write_tx);
@@ -643,13 +654,24 @@ mod unix_tun {
         diagnostics::record("INFO", "tun", format!("TUN engine started (fd={tun_fd})"));
 
         let net_key = state.network.read().unwrap_or_else(|e| e.into_inner()).network_key.clone();
+        let yt_pref = state
+            .youtube_route_pref
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         doh.on_network_changed(&net_key);
-        state
-            .warp
-            .set_runtime_handle(Some(tokio::runtime::Handle::current()));
-        if state.warp.is_enabled() {
+        let rt_handle = tokio::runtime::Handle::current();
+        state.warp.set_runtime_handle(Some(rt_handle.clone()));
+        if crate::auto_tuner::should_eagerly_start_warp(
+            state.is_local_only(),
+            state.warp.is_enabled(),
+            state.warp.is_discord_enabled(),
+            &yt_pref,
+        ) {
             state.warp.start_async(net_key);
         }
+        state.byedpi.set_runtime_handle(Some(rt_handle));
+        state.byedpi.start_async();
 
         let mut poll_tick = tokio::time::interval(Duration::from_millis(5));
         poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -675,6 +697,7 @@ mod unix_tun {
                         &mut udp_sessions,
                         &dns_sem,
                         &yt_fallback_gate,
+                        &yt_chain_gate,
                         my_gen,
                         &shutdown_rx,
                     );
@@ -702,6 +725,7 @@ mod unix_tun {
                     &mut udp_sessions,
                     &dns_sem,
                     &yt_fallback_gate,
+                    &yt_chain_gate,
                     my_gen,
                     &shutdown_rx,
                 );
@@ -834,11 +858,457 @@ mod unix_tun {
         if state.engine_gen.load(Ordering::SeqCst) == my_gen {
             state.warp.stop();
             state.warp.set_runtime_handle(None);
+            state.byedpi.stop_async().await;
+            state.byedpi.set_runtime_handle(None);
+        } else {
+            state.byedpi.wait_stopped_async().await;
         }
         drop(tun_write_tx);
         let _ = io_handle.await;
         diagnostics::record("INFO", "tun", "TUN engine stopped cleanly");
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_byedpi_youtube_attempt(
+        dst_ip: Ipv4Addr,
+        dst_port: u16,
+        domain_label: &str,
+        byedpi: &crate::byedpi::ByeDpiManager,
+        yt_chain_gate: &Arc<Mutex<YoutubeChainGate>>,
+        deferred_first_payload: &mut Option<Vec<u8>>,
+        to_up_rx: &mut mpsc::Receiver<Vec<u8>>,
+        from_up_tx: &mpsc::Sender<UpstreamMsg>,
+        wake: &Arc<Notify>,
+        is_stopping: impl Fn() -> bool,
+    ) -> StageStreamOutcome {
+        if is_stopping() {
+            return StageStreamOutcome::Stopping;
+        }
+        if byedpi.listen_port().is_none() {
+            return StageStreamOutcome::Unavailable;
+        }
+
+        let initial_payload = match deferred_first_payload.take() {
+            Some(buf) => buf,
+            None => match to_up_rx.recv().await {
+                Some(first_raw) => reassemble_client_hello(first_raw, to_up_rx).await,
+                None => return StageStreamOutcome::ClientClosed,
+            },
+        };
+
+        let mut replay = ZeroRxReplayState::new(
+            Instant::now(),
+            WARP_ZERO_RX_RETRY_WINDOW,
+            WARP_REPLAY_BUF_MAX_BYTES,
+        );
+        replay.record_tx(&initial_payload);
+        let mut payload_to_send = initial_payload;
+        let mut counted_routed = false;
+        let mut client_half_closed = false;
+
+        for attempt in 0..2 {
+            if is_stopping() {
+                return StageStreamOutcome::Stopping;
+            }
+            let Some(port) = byedpi.listen_port() else {
+                if let Some(fb) = replay.take_fallback_payload() {
+                    if !fb.is_empty() {
+                        *deferred_first_payload = Some(fb);
+                    }
+                }
+                return if attempt == 0 {
+                    StageStreamOutcome::Unavailable
+                } else {
+                    StageStreamOutcome::DoubleZeroRx
+                };
+            };
+
+            // Pass IPv4 target so ciadpi uses our DoH-resolved IP and still applies -H rules on SNI/Host.
+            let mut stream = match socks5::connect_via_socks5(
+                "127.0.0.1",
+                port,
+                "",
+                "",
+                Socks5Target::Ipv4(dst_ip, dst_port),
+            )
+            .await
+            {
+                Ok(s) => {
+                    let _ = s.set_nodelay(true);
+                    if !counted_routed {
+                        counted_routed = true;
+                        byedpi.record_flow_routed();
+                    }
+                    s
+                }
+                Err(err) => {
+                    if is_stopping() {
+                        return StageStreamOutcome::Stopping;
+                    }
+                    diagnostics::record(
+                        "WARN",
+                        "byedpi",
+                        format!("ByeDPI SOCKS5 connect {domain_label}:{dst_port} attempt {} failed: {err}", attempt + 1),
+                    );
+                    if attempt == 0 && byedpi.listen_port().is_some() {
+                        if let Some(retry_bytes) = replay.try_take_retry(Instant::now()) {
+                            payload_to_send = retry_bytes;
+                            continue;
+                        }
+                    }
+                    if let Some(fb) = replay.take_fallback_payload() {
+                        if !fb.is_empty() {
+                            *deferred_first_payload = Some(fb);
+                        }
+                    }
+                    return if byedpi.listen_port().is_none() && attempt == 0 {
+                        StageStreamOutcome::Unavailable
+                    } else {
+                        StageStreamOutcome::DoubleZeroRx
+                    };
+                }
+            };
+
+            if !payload_to_send.is_empty() {
+                if let Err(e) = stream.write_all(&payload_to_send).await {
+                    if is_stopping() {
+                        return StageStreamOutcome::Stopping;
+                    }
+                    diagnostics::record(
+                        "WARN",
+                        "byedpi",
+                        format!("ByeDPI initial write {domain_label}:{dst_port} err: {e}"),
+                    );
+                    if attempt == 0 {
+                        if let Some(retry_bytes) = replay.try_take_retry(Instant::now()) {
+                            payload_to_send = retry_bytes;
+                            continue;
+                        }
+                    }
+                    if let Some(fb) = replay.take_fallback_payload() {
+                        if !fb.is_empty() {
+                            *deferred_first_payload = Some(fb);
+                        }
+                    }
+                    return StageStreamOutcome::DoubleZeroRx;
+                }
+                let _ = stream.flush().await;
+            }
+
+            let (mut rd, mut wr) = stream.split();
+            let mut read_buf = vec![0u8; 65536];
+            let mut stream_rx_bytes: u64 = 0;
+            let hello_deadline = tokio::time::Instant::now() + Duration::from_millis(2500);
+            let mut failed_with_zero_rx = false;
+
+            loop {
+                tokio::select! {
+                    _ = from_up_tx.closed() => {
+                        return StageStreamOutcome::ClientClosed;
+                    }
+                    maybe_out = to_up_rx.recv(), if !client_half_closed => {
+                        match maybe_out {
+                            Some(data) => {
+                                replay.record_tx(&data);
+                                if wr.write_all(&data).await.is_err() {
+                                    if stream_rx_bytes == 0 {
+                                        failed_with_zero_rx = true;
+                                    }
+                                    break;
+                                }
+                            }
+                            None => {
+                                client_half_closed = true;
+                                let _ = wr.shutdown().await;
+                            }
+                        }
+                    }
+                    _ = tokio::time::sleep_until(hello_deadline), if stream_rx_bytes == 0 => {
+                        diagnostics::record(
+                            "WARN",
+                            "byedpi",
+                            format!("ByeDPI {domain_label}:{dst_port} rx=0B timeout (attempt {})", attempt + 1),
+                        );
+                        failed_with_zero_rx = true;
+                        break;
+                    }
+                    res = rd.read(&mut read_buf) => {
+                        match res {
+                            Ok(0) => {
+                                if stream_rx_bytes == 0 {
+                                    diagnostics::record(
+                                        "WARN",
+                                        "byedpi",
+                                        format!("ByeDPI {domain_label}:{dst_port} EOF with rx=0B (attempt {})", attempt + 1),
+                                    );
+                                    failed_with_zero_rx = true;
+                                }
+                                break;
+                            }
+                            Err(e) => {
+                                if stream_rx_bytes == 0 {
+                                    diagnostics::record(
+                                        "WARN",
+                                        "byedpi",
+                                        format!("ByeDPI {domain_label}:{dst_port} read err with rx=0B (attempt {}): {e}", attempt + 1),
+                                    );
+                                    failed_with_zero_rx = true;
+                                }
+                                break;
+                            }
+                            Ok(n) => {
+                                if stream_rx_bytes == 0 {
+                                    replay.on_rx();
+                                    yt_chain_gate
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .record_byedpi_rx_success();
+                                    diagnostics::record(
+                                        "INFO",
+                                        "byedpi",
+                                        format!("ByeDPI {domain_label}:{dst_port} replied {n}B"),
+                                    );
+                                }
+                                stream_rx_bytes += n as u64;
+                                if from_up_tx.send(UpstreamMsg::Data(read_buf[..n].to_vec())).await.is_err() {
+                                    return StageStreamOutcome::ClientClosed;
+                                }
+                                wake.notify_one();
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !failed_with_zero_rx {
+                let _ = from_up_tx.send(UpstreamMsg::Eof).await;
+                wake.notify_one();
+                return StageStreamOutcome::Completed;
+            }
+
+            if is_stopping() {
+                return StageStreamOutcome::Stopping;
+            }
+
+            if attempt == 0 {
+                if let Some(retry_bytes) = replay.try_take_retry(Instant::now()) {
+                    diagnostics::record(
+                        "INFO",
+                        "byedpi",
+                        format!("ByeDPI {domain_label}:{dst_port} retrying once after rx=0B"),
+                    );
+                    payload_to_send = retry_bytes;
+                    continue;
+                }
+            }
+
+            if let Some(fb) = replay.take_fallback_payload() {
+                if !fb.is_empty() {
+                    *deferred_first_payload = Some(fb);
+                }
+            }
+            return StageStreamOutcome::DoubleZeroRx;
+        }
+
+        if let Some(fb) = replay.take_fallback_payload() {
+            if !fb.is_empty() {
+                *deferred_first_payload = Some(fb);
+            }
+        }
+        StageStreamOutcome::DoubleZeroRx
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_local_dpi_youtube_attempt(
+        dst_ip: Ipv4Addr,
+        dst_port: u16,
+        domain_label: &str,
+        is_dead_subnet: bool,
+        is_googlevideo: bool,
+        strategy: &crate::state::DpiStrategy,
+        doh_task: &Arc<DohResolver>,
+        yt_chain_gate: &Arc<Mutex<YoutubeChainGate>>,
+        deferred_first_payload: &mut Option<Vec<u8>>,
+        to_up_rx: &mut mpsc::Receiver<Vec<u8>>,
+        from_up_tx: &mpsc::Sender<UpstreamMsg>,
+        wake: &Arc<Notify>,
+        is_stopping: impl Fn() -> bool,
+    ) -> LocalDpiOutcome {
+        if is_stopping() {
+            return LocalDpiOutcome::Stopping;
+        }
+        let remote = SocketAddr::V4(SocketAddrV4::new(dst_ip, dst_port));
+        let Ok(tcp_sock) = TcpSocket::new_v4() else {
+            return LocalDpiOutcome::FailedBeforeRx;
+        };
+        if !jni_bridge::protect_socket(tcp_sock.as_raw_fd()) {
+            diagnostics::record("ERROR", "tcp", "protect_socket returned false");
+            return LocalDpiOutcome::FailedBeforeRx;
+        }
+        if doh_task.should_limit_mss(dst_ip) {
+            dpi_engine::set_tcp_maxseg(tcp_sock.as_raw_fd(), 120);
+        }
+        let connect_dur = if is_dead_subnet {
+            Duration::from_millis(500)
+        } else if is_googlevideo {
+            Duration::from_millis(2500)
+        } else {
+            Duration::from_secs(6)
+        };
+        let mut stream = match tokio::time::timeout(connect_dur, tcp_sock.connect(remote)).await {
+            Ok(Ok(s)) => {
+                diagnostics::record("INFO", "tcp", format!("TCP_OPEN {remote} (yt local_dpi)"));
+                s
+            }
+            Ok(Err(e)) => {
+                if is_stopping() {
+                    return LocalDpiOutcome::Stopping;
+                }
+                diagnostics::record("WARN", "tcp", format!("connect {remote} failed: {e}"));
+                return LocalDpiOutcome::FailedBeforeRx;
+            }
+            Err(_) => {
+                if is_stopping() {
+                    return LocalDpiOutcome::Stopping;
+                }
+                diagnostics::record("WARN", "tcp", format!("connect {remote} timeout"));
+                return LocalDpiOutcome::FailedBeforeRx;
+            }
+        };
+
+        let initial_payload = match deferred_first_payload.take() {
+            Some(buf) => buf,
+            None => match to_up_rx.recv().await {
+                Some(first_raw) => reassemble_client_hello(first_raw, to_up_rx).await,
+                None => return LocalDpiOutcome::ClientClosed,
+            },
+        };
+
+        let mut replay = ZeroRxReplayState::new(
+            Instant::now(),
+            WARP_ZERO_RX_RETRY_WINDOW,
+            WARP_REPLAY_BUF_MAX_BYTES,
+        );
+        replay.record_tx(&initial_payload);
+
+        if let Err(e) =
+            dpi_engine::send_initial_payload(&mut stream, remote, &initial_payload, strategy).await
+        {
+            if is_stopping() {
+                return LocalDpiOutcome::Stopping;
+            }
+            diagnostics::record("WARN", "tcp", format!("initial write {remote} err: {e}"));
+            if let Some(fb) = replay.take_fallback_payload() {
+                if !fb.is_empty() {
+                    *deferred_first_payload = Some(fb);
+                }
+            }
+            return LocalDpiOutcome::FailedBeforeRx;
+        }
+
+        let (mut rd, mut wr) = stream.split();
+        let mut read_buf = vec![0u8; 65536];
+        let mut logged_rx = false;
+        let mut client_half_closed = false;
+        let hello_wait_ms = if is_dead_subnet { 500 } else { 2500 };
+        let hello_deadline = tokio::time::Instant::now() + Duration::from_millis(hello_wait_ms);
+        loop {
+            tokio::select! {
+                _ = from_up_tx.closed() => {
+                    return LocalDpiOutcome::ClientClosed;
+                }
+                maybe_out = to_up_rx.recv(), if !client_half_closed => {
+                    match maybe_out {
+                        Some(data) => {
+                            replay.record_tx(&data);
+                            if wr.write_all(&data).await.is_err() {
+                                break;
+                            }
+                        }
+                        None => {
+                            client_half_closed = true;
+                            let _ = wr.shutdown().await;
+                        }
+                    }
+                }
+                _ = tokio::time::sleep_until(hello_deadline), if !logged_rx => {
+                    if is_stopping() {
+                        return LocalDpiOutcome::Stopping;
+                    }
+                    diagnostics::record(
+                        "WARN",
+                        "tcp",
+                        format!("local DPI {domain_label}:{dst_port} no ServerHello in {hello_wait_ms}ms"),
+                    );
+                    if let Some(fb) = replay.take_fallback_payload() {
+                        if !fb.is_empty() {
+                            *deferred_first_payload = Some(fb);
+                        }
+                    }
+                    return LocalDpiOutcome::FailedBeforeRx;
+                }
+                res = rd.read(&mut read_buf) => {
+                    match res {
+                        Ok(0) => {
+                            if !logged_rx {
+                                if is_stopping() {
+                                    return LocalDpiOutcome::Stopping;
+                                }
+                                if let Some(fb) = replay.take_fallback_payload() {
+                                    if !fb.is_empty() {
+                                        *deferred_first_payload = Some(fb);
+                                    }
+                                }
+                                return LocalDpiOutcome::FailedBeforeRx;
+                            }
+                            break;
+                        }
+                        Err(e) => {
+                            if !logged_rx {
+                                if is_stopping() {
+                                    return LocalDpiOutcome::Stopping;
+                                }
+                                diagnostics::record(
+                                    "WARN",
+                                    "tcp",
+                                    format!("local DPI {domain_label}:{dst_port} read err: {e}"),
+                                );
+                                if let Some(fb) = replay.take_fallback_payload() {
+                                    if !fb.is_empty() {
+                                        *deferred_first_payload = Some(fb);
+                                    }
+                                }
+                                return LocalDpiOutcome::FailedBeforeRx;
+                            }
+                            break;
+                        }
+                        Ok(n) => {
+                            if !logged_rx {
+                                logged_rx = true;
+                                replay.on_rx();
+                                yt_chain_gate
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .record_local_dpi_rx_success();
+                                diagnostics::record(
+                                    "INFO",
+                                    "tcp",
+                                    format!("local DPI {domain_label}:{dst_port} replied {n}B"),
+                                );
+                            }
+                            if from_up_tx.send(UpstreamMsg::Data(read_buf[..n].to_vec())).await.is_err() {
+                                return LocalDpiOutcome::ClientClosed;
+                            }
+                            wake.notify_one();
+                        }
+                    }
+                }
+            }
+        }
+        let _ = from_up_tx.send(UpstreamMsg::Eof).await;
+        wake.notify_one();
+        LocalDpiOutcome::Completed
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -854,6 +1324,7 @@ mod unix_tun {
         udp_sessions: &mut HashMap<FlowKey, mpsc::Sender<Vec<u8>>>,
         dns_sem: &Arc<Semaphore>,
         yt_fallback_gate: &Arc<Mutex<YoutubeFallbackGate>>,
+        yt_chain_gate: &Arc<Mutex<YoutubeChainGate>>,
         my_gen: u64,
         shutdown_rx: &watch::Receiver<bool>,
     ) {
@@ -869,12 +1340,44 @@ mod unix_tun {
             return;
         }
         let ihl = ((pkt[0] & 0x0F) as usize) * 4;
-        if pkt.len() < ihl {
+        if ihl < 20 || pkt.len() < ihl {
             return;
         }
         let proto = pkt[9];
         let src_ip = Ipv4Addr::new(pkt[12], pkt[13], pkt[14], pkt[15]);
         let dst_ip = Ipv4Addr::new(pkt[16], pkt[17], pkt[18], pkt[19]);
+
+        let (l4_src_port, l4_dst_port) = if (proto == 6 || proto == 17) && pkt.len() >= ihl + 4 {
+            (
+                Some(u16::from_be_bytes([pkt[ihl], pkt[ihl + 1]])),
+                Some(u16::from_be_bytes([pkt[ihl + 2], pkt[ihl + 3]])),
+            )
+        } else {
+            (None, None)
+        };
+        if let Some(hit) = detect_tun_loop_packet(
+            src_ip,
+            dst_ip,
+            l4_src_port,
+            l4_dst_port,
+            state.byedpi.active_or_starting_port(),
+        ) {
+            let count = state
+                .byedpi
+                .record_tun_loop_packet(hit == TunLoopGuardHit::CiadpiLoopbackPort);
+            if count == 1 || count == 10 || count.is_multiple_of(100) {
+                let kind = match hit {
+                    TunLoopGuardHit::CiadpiLoopbackPort => "ciadpi_loopback_port",
+                    TunLoopGuardHit::LoopbackPacket => "loopback_packet",
+                };
+                diagnostics::record(
+                    "WARN",
+                    "byedpi",
+                    format!("TUN loop guard dropped {kind} (proto={proto}, total={count})"),
+                );
+            }
+            return;
+        }
 
         if proto == 17 && pkt.len() >= ihl + 8 {
             let src_port = u16::from_be_bytes([pkt[ihl], pkt[ihl + 1]]);
@@ -1041,10 +1544,17 @@ mod unix_tun {
 
             if is_syn && !tcp_sessions.contains_key(&flow) {
                 let hybrid_cfg = state.hybrid_config.read().unwrap_or_else(|e| e.into_inner()).clone();
-                let warp_enabled = state.warp.is_enabled();
+                let local_only = state.is_local_only();
+                let warp_enabled = !local_only && state.warp.is_enabled();
+                let byedpi_active = state.byedpi.is_running();
                 let cached_domain = doh.lookup_domain(dst_ip);
                 let syn_hybrid =
                     should_route_via_hybrid(&hybrid_cfg, dst_ip, cached_domain.as_deref());
+                let syn_is_yt_domain = cached_domain
+                    .as_deref()
+                    .map(is_youtube_dpi_fallback_domain)
+                    .unwrap_or(false)
+                    || doh.is_googlevideo_ip(dst_ip);
                 let syn_is_warp_domain = cached_domain
                     .as_deref()
                     .map(|d| state.warp.should_route_domain_via_warp(d))
@@ -1097,31 +1607,36 @@ mod unix_tun {
                     let wake = wake_notify.clone();
                     let doh_task = doh.clone();
                     let warp_task = state.warp.clone();
+                    let byedpi_task = state.byedpi.clone();
                     let state_task = state.clone();
                     let shutdown_task = shutdown_rx.clone();
                     let yt_gate_task = yt_fallback_gate.clone();
+                    let yt_chain_task = yt_chain_gate.clone();
                     let current_net_key = state
                         .network
                         .read()
                         .unwrap_or_else(|e| e.into_inner())
                         .network_key
                         .clone();
-                    let prefer_local_yt_in_auto = state.warp.is_auto_profile()
-                        && state
-                            .youtube_route_pref
-                            .read()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .as_str()
-                            == "local_dpi";
+                    let yt_route_pref = state
+                        .youtube_route_pref
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    let prefer_local_yt_in_auto =
+                        state.warp.is_auto_profile() && yt_route_pref.as_str() == "local_dpi";
                     let remote = SocketAddr::V4(SocketAddrV4::new(dst_ip, dst_port));
                     diagnostics::record("INFO", "tun", format!("TCP SYN -> {remote}"));
                     tokio::spawn(async move {
                         let mut deferred_first_payload: Option<Vec<u8>> = None;
                         let mut sni_domain: Option<String> = None;
 
-                        // Sniff TLS ClientHello SNI when hybrid or WARP is active and domain wasn't matched from DNS cache
+                        // Sniff TLS ClientHello SNI when hybrid, WARP, or ByeDPI routing may apply
                         let need_sni_sniff = (hybrid_cfg.enabled && !syn_hybrid)
-                            || (warp_enabled && !syn_warp && !syn_hybrid);
+                            || ((warp_enabled || byedpi_active || local_only)
+                                && !syn_is_yt_domain
+                                && !syn_warp
+                                && !syn_hybrid);
                         if need_sni_sniff && (dst_port == 443 || dst_port == 80) {
                             if let Ok(Some(initial_chunk)) = tokio::time::timeout(
                                 Duration::from_millis(150),
@@ -1146,22 +1661,206 @@ mod unix_tun {
                             dst_ip,
                             effective_domain.as_deref(),
                         );
+                        let local_only_now = state_task.is_local_only();
+                        let warp_allowed = !local_only_now && warp_task.is_enabled();
+                        let is_youtube_target = effective_domain
+                            .as_deref()
+                            .map(is_youtube_dpi_fallback_domain)
+                            .unwrap_or(false)
+                            || doh_task.is_googlevideo_ip(dst_ip);
                         let is_warp_target = effective_domain
                             .as_deref()
                             .map(|d| warp_task.should_route_domain_via_warp(d))
                             .unwrap_or(false)
                             || doh_task.is_googlevideo_ip(dst_ip);
-                        let use_warp = !use_hybrid && warp_task.is_enabled() && is_warp_target;
+
+                        let is_dead_subnet = DohResolver::is_dead_cache_subnet(dst_ip);
+                        let mut is_googlevideo = !use_hybrid
+                            && (doh_task.is_googlevideo_ip(dst_ip)
+                                || effective_domain
+                                    .as_deref()
+                                    .map(|d| d.to_ascii_lowercase().contains("googlevideo"))
+                                    .unwrap_or(false));
+
+                        let tun_stopping = || {
+                            is_tun_stopping(
+                                state_task.engine_gen.load(Ordering::SeqCst),
+                                my_gen,
+                                *shutdown_task.borrow(),
+                            )
+                        };
+
+                        let mut already_tried_local_dpi = false;
+                        let mut escalated_to_warp = false;
+                        let mut yt_starts_with_warp = false;
+
+                        if !use_hybrid && is_youtube_target {
+                            if tun_stopping() {
+                                return;
+                            }
+                            let domain_label = effective_domain
+                                .as_deref()
+                                .unwrap_or("youtube")
+                                .to_string();
+                            let base_route =
+                                YoutubeRouteStage::from_pref(&yt_route_pref, local_only_now);
+                            let (active_stage, transition) = {
+                                let mut gate = yt_chain_task
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                gate.sync_context(&current_net_key, base_route, local_only_now);
+                                gate.evaluate_for_flow(
+                                    Instant::now(),
+                                    byedpi_task.is_running(),
+                                    warp_allowed,
+                                    tun_stopping(),
+                                )
+                            };
+                            log_youtube_chain_transition(transition, &byedpi_task);
+
+                            let stages = ordered_youtube_stages(active_stage, warp_allowed);
+                            if stages.first() == Some(&YoutubeRouteStage::Warp) {
+                                yt_starts_with_warp = true;
+                            } else {
+                                let mut proceed_to_local_dpi =
+                                    active_stage == YoutubeRouteStage::LocalDpi;
+
+                                if active_stage == YoutubeRouteStage::ByeDpi {
+                                    match run_byedpi_youtube_attempt(
+                                        dst_ip,
+                                        dst_port,
+                                        &domain_label,
+                                        &byedpi_task,
+                                        &yt_chain_task,
+                                        &mut deferred_first_payload,
+                                        &mut to_up_rx,
+                                        &from_up_tx,
+                                        &wake,
+                                        tun_stopping,
+                                    )
+                                    .await
+                                    {
+                                        StageStreamOutcome::Completed
+                                        | StageStreamOutcome::ClientClosed
+                                        | StageStreamOutcome::Stopping => return,
+                                        StageStreamOutcome::Unavailable => {
+                                            byedpi_task.record_flow_fallback();
+                                            let tr = yt_chain_task
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner())
+                                                .record_byedpi_unavailable(
+                                                    Instant::now(),
+                                                    tun_stopping(),
+                                                );
+                                            log_youtube_chain_transition(tr, &byedpi_task);
+                                            proceed_to_local_dpi = true;
+                                        }
+                                        StageStreamOutcome::DoubleZeroRx => {
+                                            byedpi_task.record_flow_fallback();
+                                            let tr = yt_chain_task
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner())
+                                                .record_byedpi_double_zero_rx(
+                                                    Instant::now(),
+                                                    tun_stopping(),
+                                                );
+                                            log_youtube_chain_transition(tr, &byedpi_task);
+                                            diagnostics::record(
+                                                "WARN",
+                                                "byedpi",
+                                                format!(
+                                                    "ByeDPI {domain_label}:{dst_port} double rx=0B -> built-in local DPI"
+                                                ),
+                                            );
+                                            proceed_to_local_dpi = true;
+                                        }
+                                    }
+                                }
+
+                                if proceed_to_local_dpi {
+                                    already_tried_local_dpi = true;
+                                    match run_local_dpi_youtube_attempt(
+                                        dst_ip,
+                                        dst_port,
+                                        &domain_label,
+                                        is_dead_subnet,
+                                        is_googlevideo,
+                                        &strategy,
+                                        &doh_task,
+                                        &yt_chain_task,
+                                        &mut deferred_first_payload,
+                                        &mut to_up_rx,
+                                        &from_up_tx,
+                                        &wake,
+                                        tun_stopping,
+                                    )
+                                    .await
+                                    {
+                                        LocalDpiOutcome::Completed
+                                        | LocalDpiOutcome::ClientClosed
+                                        | LocalDpiOutcome::Stopping => return,
+                                        LocalDpiOutcome::FailedBeforeRx => {
+                                            if warp_allowed {
+                                                let tr = yt_chain_task
+                                                    .lock()
+                                                    .unwrap_or_else(|e| e.into_inner())
+                                                    .record_local_dpi_failure(
+                                                        Instant::now(),
+                                                        tun_stopping(),
+                                                        warp_allowed,
+                                                    );
+                                                log_youtube_chain_transition(tr, &byedpi_task);
+                                                diagnostics::record(
+                                                    "WARN",
+                                                    "tcp",
+                                                    format!(
+                                                        "local DPI {domain_label}:{dst_port} failed -> WARP fallback"
+                                                    ),
+                                                );
+                                                escalated_to_warp = true;
+                                            } else {
+                                                if local_only_now {
+                                                    byedpi_task.record_local_only_failed_flow();
+                                                }
+                                                if is_dead_subnet {
+                                                    doh_task.blacklist_ip(dst_ip);
+                                                    let _ =
+                                                        from_up_tx.send(UpstreamMsg::AbortRst).await;
+                                                } else if is_googlevideo {
+                                                    doh_task.record_googlevideo_failure(dst_ip);
+                                                    let _ =
+                                                        from_up_tx.send(UpstreamMsg::AbortRst).await;
+                                                } else {
+                                                    let _ = from_up_tx.send(UpstreamMsg::Eof).await;
+                                                }
+                                                wake.notify_one();
+                                                return;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        let use_warp = !use_hybrid
+                            && warp_allowed
+                            && (escalated_to_warp
+                                || (!is_youtube_target && is_warp_target)
+                                || (is_youtube_target && yt_starts_with_warp));
 
                         if use_warp {
+                            if !warp_task.is_running() {
+                                warp_task.start_async(current_net_key.clone());
+                            }
                             let domain_label = effective_domain
                                 .as_deref()
                                 .unwrap_or("youtube")
                                 .to_string();
                             let is_media_stream = doh_task.is_googlevideo_ip(dst_ip)
                                 || domain_label.to_ascii_lowercase().contains("googlevideo");
-                            let is_yt_fallback = is_youtube_dpi_fallback_domain(&domain_label)
-                                || is_media_stream;
+                            let is_yt_fallback = !already_tried_local_dpi
+                                && (is_youtube_dpi_fallback_domain(&domain_label)
+                                    || is_media_stream);
                             let engine_stopping = || {
                                 is_engine_stopping(
                                     state_task.engine_gen.load(Ordering::SeqCst),
@@ -1185,7 +1884,7 @@ mod unix_tun {
                                     warp_task.set_yt_fallback_gate_active(false);
                                 }
                             }
-                            if is_yt_fallback && prefer_local_yt_in_auto {
+                            if is_yt_fallback && prefer_local_yt_in_auto && !escalated_to_warp {
                                 warp_task.record_local_dpi_fallback();
                                 skip_warp_for_local_dpi = true;
                             } else if is_yt_fallback {
@@ -1494,14 +2193,6 @@ mod unix_tun {
                                 }
                             }
                         }
-
-                        let is_dead_subnet = DohResolver::is_dead_cache_subnet(dst_ip);
-                        let mut is_googlevideo = !use_hybrid
-                            && (doh_task.is_googlevideo_ip(dst_ip)
-                                || effective_domain
-                                    .as_deref()
-                                    .map(|d| d.to_ascii_lowercase().contains("googlevideo"))
-                                    .unwrap_or(false));
 
                         let mut stream = if use_hybrid {
                             let target = match effective_domain.clone() {
@@ -1846,6 +2537,386 @@ mod unix_tun {
     }
 }
 
+#[cfg(unix)]
+enum StageStreamOutcome {
+    Completed,
+    ClientClosed,
+    Stopping,
+    Unavailable,
+    DoubleZeroRx,
+}
+
+#[cfg(unix)]
+enum LocalDpiOutcome {
+    Completed,
+    ClientClosed,
+    Stopping,
+    FailedBeforeRx,
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum YoutubeRouteStage {
+    ByeDpi,
+    LocalDpi,
+    Warp,
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+impl YoutubeRouteStage {
+    pub(crate) fn from_pref(pref: &str, local_only: bool) -> Self {
+        match pref {
+            "local_dpi" => Self::LocalDpi,
+            "warp" if !local_only => Self::Warp,
+            _ => Self::ByeDpi,
+        }
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::ByeDpi => "byedpi",
+            Self::LocalDpi => "local_dpi",
+            Self::Warp => "warp",
+        }
+    }
+}
+
+/// Ordered attempt chain for a YouTube TCP stream starting at `active_stage`.
+/// When `warp_allowed` is false (e.g. `local_only == true`), `Warp` is never included.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) fn ordered_youtube_stages(
+    active_stage: YoutubeRouteStage,
+    warp_allowed: bool,
+) -> Vec<YoutubeRouteStage> {
+    match active_stage {
+        YoutubeRouteStage::ByeDpi => {
+            if warp_allowed {
+                vec![
+                    YoutubeRouteStage::ByeDpi,
+                    YoutubeRouteStage::LocalDpi,
+                    YoutubeRouteStage::Warp,
+                ]
+            } else {
+                vec![YoutubeRouteStage::ByeDpi, YoutubeRouteStage::LocalDpi]
+            }
+        }
+        YoutubeRouteStage::LocalDpi => {
+            if warp_allowed {
+                vec![YoutubeRouteStage::LocalDpi, YoutubeRouteStage::Warp]
+            } else {
+                vec![YoutubeRouteStage::LocalDpi]
+            }
+        }
+        YoutubeRouteStage::Warp => {
+            if warp_allowed {
+                vec![YoutubeRouteStage::Warp, YoutubeRouteStage::LocalDpi]
+            } else {
+                vec![YoutubeRouteStage::ByeDpi, YoutubeRouteStage::LocalDpi]
+            }
+        }
+    }
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum YoutubeChainTransition {
+    None,
+    Switched {
+        from: YoutubeRouteStage,
+        to: YoutubeRouteStage,
+        reason: &'static str,
+    },
+}
+
+/// Clock-injected hysteresis gate for the 3-stage YouTube chain:
+/// `ByeDPI -> built-in LocalDPI -> WARP` (ending at `LocalDPI` when `local_only` is enabled).
+#[cfg_attr(not(unix), allow(dead_code))]
+#[derive(Debug)]
+pub(crate) struct YoutubeChainGate {
+    min_hold: Duration,
+    recovery_hold: Duration,
+    failure_threshold: u32,
+    network_key: String,
+    base_route: YoutubeRouteStage,
+    local_only: bool,
+    stage: YoutubeRouteStage,
+    demoted_at: Option<Instant>,
+    byedpi_healthy_since: Option<Instant>,
+    byedpi_consecutive_failures: u32,
+    local_dpi_consecutive_failures: u32,
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) fn is_tun_stopping(
+    current_engine_gen: u64,
+    task_engine_gen: u64,
+    shutdown_requested: bool,
+) -> bool {
+    shutdown_requested || current_engine_gen != task_engine_gen
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+impl YoutubeChainGate {
+    pub(crate) fn new(min_hold: Duration, recovery_hold: Duration, failure_threshold: u32) -> Self {
+        Self {
+            min_hold,
+            recovery_hold,
+            failure_threshold: failure_threshold.max(1),
+            network_key: String::new(),
+            base_route: YoutubeRouteStage::ByeDpi,
+            local_only: false,
+            stage: YoutubeRouteStage::ByeDpi,
+            demoted_at: None,
+            byedpi_healthy_since: None,
+            byedpi_consecutive_failures: 0,
+            local_dpi_consecutive_failures: 0,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stage(&self) -> YoutubeRouteStage {
+        self.stage
+    }
+
+    pub(crate) fn sync_context(
+        &mut self,
+        network_key: &str,
+        base_route: YoutubeRouteStage,
+        local_only: bool,
+    ) {
+        let clamped_base = if local_only && base_route == YoutubeRouteStage::Warp {
+            YoutubeRouteStage::ByeDpi
+        } else {
+            base_route
+        };
+        if self.network_key.is_empty() {
+            self.network_key = network_key.to_string();
+            self.base_route = clamped_base;
+            self.local_only = local_only;
+            self.stage = clamped_base;
+            return;
+        }
+        let changed = self.network_key != network_key
+            || self.base_route != clamped_base
+            || self.local_only != local_only;
+        if changed {
+            self.network_key = network_key.to_string();
+            self.base_route = clamped_base;
+            self.local_only = local_only;
+            self.stage = clamped_base;
+            self.demoted_at = None;
+            self.byedpi_healthy_since = None;
+            self.byedpi_consecutive_failures = 0;
+            self.local_dpi_consecutive_failures = 0;
+        }
+    }
+
+    pub(crate) fn evaluate_for_flow(
+        &mut self,
+        now: Instant,
+        byedpi_ready: bool,
+        warp_allowed: bool,
+        engine_stopping: bool,
+    ) -> (YoutubeRouteStage, YoutubeChainTransition) {
+        if engine_stopping {
+            return (self.stage, YoutubeChainTransition::None);
+        }
+
+        if self.stage == YoutubeRouteStage::Warp && !warp_allowed {
+            let from = self.stage;
+            self.stage = if byedpi_ready {
+                YoutubeRouteStage::ByeDpi
+            } else {
+                YoutubeRouteStage::LocalDpi
+            };
+            self.demoted_at = None;
+            self.byedpi_healthy_since = None;
+            return (
+                self.stage,
+                YoutubeChainTransition::Switched {
+                    from,
+                    to: self.stage,
+                    reason: "local_only",
+                },
+            );
+        }
+
+        if self.stage == YoutubeRouteStage::ByeDpi && !byedpi_ready {
+            self.stage = YoutubeRouteStage::LocalDpi;
+            self.demoted_at = Some(now);
+            self.byedpi_healthy_since = None;
+            self.byedpi_consecutive_failures = 0;
+            return (
+                self.stage,
+                YoutubeChainTransition::Switched {
+                    from: YoutubeRouteStage::ByeDpi,
+                    to: YoutubeRouteStage::LocalDpi,
+                    reason: "byedpi_unavailable",
+                },
+            );
+        }
+
+        // Hysteresis recovery back to ByeDPI when base_route is ByeDPI
+        if self.base_route == YoutubeRouteStage::ByeDpi && self.stage != YoutubeRouteStage::ByeDpi {
+            if !byedpi_ready {
+                self.byedpi_healthy_since = None;
+                return (self.stage, YoutubeChainTransition::None);
+            }
+            let healthy_since = *self.byedpi_healthy_since.get_or_insert(now);
+            let held_enough = self
+                .demoted_at
+                .is_some_and(|t| now.saturating_duration_since(t) >= self.min_hold);
+            let recovered_enough = now.saturating_duration_since(healthy_since) >= self.recovery_hold;
+            if held_enough && recovered_enough {
+                let from = self.stage;
+                self.stage = YoutubeRouteStage::ByeDpi;
+                self.demoted_at = None;
+                self.byedpi_healthy_since = None;
+                self.byedpi_consecutive_failures = 0;
+                self.local_dpi_consecutive_failures = 0;
+                return (
+                    self.stage,
+                    YoutubeChainTransition::Switched {
+                        from,
+                        to: YoutubeRouteStage::ByeDpi,
+                        reason: "byedpi_recovered",
+                    },
+                );
+            }
+        }
+
+        (self.stage, YoutubeChainTransition::None)
+    }
+
+    pub(crate) fn record_byedpi_unavailable(
+        &mut self,
+        now: Instant,
+        engine_stopping: bool,
+    ) -> YoutubeChainTransition {
+        if engine_stopping || self.stage != YoutubeRouteStage::ByeDpi {
+            return YoutubeChainTransition::None;
+        }
+        self.stage = YoutubeRouteStage::LocalDpi;
+        self.demoted_at = Some(now);
+        self.byedpi_healthy_since = None;
+        self.byedpi_consecutive_failures = 0;
+        YoutubeChainTransition::Switched {
+            from: YoutubeRouteStage::ByeDpi,
+            to: YoutubeRouteStage::LocalDpi,
+            reason: "byedpi_unavailable",
+        }
+    }
+
+    pub(crate) fn record_byedpi_double_zero_rx(
+        &mut self,
+        now: Instant,
+        engine_stopping: bool,
+    ) -> YoutubeChainTransition {
+        if engine_stopping {
+            return YoutubeChainTransition::None;
+        }
+        self.byedpi_consecutive_failures = self.byedpi_consecutive_failures.saturating_add(1);
+        if self.stage == YoutubeRouteStage::ByeDpi
+            && self.byedpi_consecutive_failures >= self.failure_threshold
+        {
+            self.stage = YoutubeRouteStage::LocalDpi;
+            self.demoted_at = Some(now);
+            self.byedpi_healthy_since = None;
+            self.byedpi_consecutive_failures = 0;
+            return YoutubeChainTransition::Switched {
+                from: YoutubeRouteStage::ByeDpi,
+                to: YoutubeRouteStage::LocalDpi,
+                reason: "byedpi_double_zero_rx",
+            };
+        }
+        YoutubeChainTransition::None
+    }
+
+    pub(crate) fn record_byedpi_rx_success(&mut self) {
+        self.byedpi_consecutive_failures = 0;
+    }
+
+    pub(crate) fn record_local_dpi_failure(
+        &mut self,
+        now: Instant,
+        engine_stopping: bool,
+        warp_allowed: bool,
+    ) -> YoutubeChainTransition {
+        if engine_stopping || !warp_allowed || self.local_only {
+            return YoutubeChainTransition::None;
+        }
+        self.local_dpi_consecutive_failures = self.local_dpi_consecutive_failures.saturating_add(1);
+        if self.stage == YoutubeRouteStage::LocalDpi
+            && self.local_dpi_consecutive_failures >= self.failure_threshold
+        {
+            self.stage = YoutubeRouteStage::Warp;
+            if self.demoted_at.is_none() {
+                self.demoted_at = Some(now);
+            }
+            self.local_dpi_consecutive_failures = 0;
+            return YoutubeChainTransition::Switched {
+                from: YoutubeRouteStage::LocalDpi,
+                to: YoutubeRouteStage::Warp,
+                reason: "local_dpi_failed",
+            };
+        }
+        YoutubeChainTransition::None
+    }
+
+    pub(crate) fn record_local_dpi_rx_success(&mut self) {
+        self.local_dpi_consecutive_failures = 0;
+    }
+}
+
+#[cfg(unix)]
+fn log_youtube_chain_transition(
+    transition: YoutubeChainTransition,
+    byedpi: &crate::byedpi::ByeDpiManager,
+) {
+    if let YoutubeChainTransition::Switched { from, to, reason } = transition {
+        byedpi.set_active_yt_route(to.as_str(), reason);
+        diagnostics::record(
+            "WARN",
+            "byedpi",
+            format!(
+                "YouTube chain switched: {} -> {} (reason={reason})",
+                from.as_str(),
+                to.as_str()
+            ),
+        );
+    }
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TunLoopGuardHit {
+    CiadpiLoopbackPort,
+    LoopbackPacket,
+}
+
+/// Detects packets appearing in TUN that target `127.0.0.1:<ciadpi_port>` or any loopback address,
+/// which would indicate a routing loop or loopback leakage into TUN.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) fn detect_tun_loop_packet(
+    src_ip: Ipv4Addr,
+    dst_ip: Ipv4Addr,
+    src_port: Option<u16>,
+    dst_port: Option<u16>,
+    ciadpi_port: Option<u16>,
+) -> Option<TunLoopGuardHit> {
+    if let Some(cp) = ciadpi_port.filter(|&p| p > 0) {
+        if (dst_ip.is_loopback() && dst_port == Some(cp))
+            || (src_ip.is_loopback() && src_port == Some(cp))
+        {
+            return Some(TunLoopGuardHit::CiadpiLoopbackPort);
+        }
+    }
+    if dst_ip.is_loopback() || src_ip.is_loopback() {
+        return Some(TunLoopGuardHit::LoopbackPacket);
+    }
+    None
+}
+
 #[cfg_attr(not(unix), allow(dead_code))]
 const WARP_ZERO_RX_RETRY_WINDOW: Duration = Duration::from_secs(7);
 #[cfg_attr(not(unix), allow(dead_code))]
@@ -2124,9 +3195,10 @@ pub(crate) fn is_youtube_dpi_fallback_domain(domain: &str) -> bool {
         || matches_domain_or_subdomain(&d, "s.youtube.com")
         || matches_domain_or_subdomain(&d, "youtube.com")
         || matches_domain_or_subdomain(&d, "googleapis.com")
+        || matches_domain_or_subdomain(&d, "googleusercontent.com")
 }
 
-#[cfg_attr(not(unix), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn is_youtube_static_preview_domain(domain: &str) -> bool {
     let d = domain.trim().trim_end_matches('.').to_ascii_lowercase();
     d == "ytimg.com"
@@ -2222,10 +3294,13 @@ mod tests {
         assert!(is_youtube_dpi_fallback_domain("s.youtube.com"));
         assert!(is_youtube_dpi_fallback_domain("www.youtube.com."));
         assert!(is_youtube_dpi_fallback_domain("youtubei.googleapis.com"));
+        assert!(is_youtube_dpi_fallback_domain("lh3.googleusercontent.com"));
+        assert!(is_youtube_dpi_fallback_domain("googleusercontent.com"));
 
         // Must NOT match lookalike or unrelated domains (Discord / Telegram)
         assert!(!is_youtube_dpi_fallback_domain("notyoutube.com"));
         assert!(!is_youtube_dpi_fallback_domain("evilgoogleapis.com"));
+        assert!(!is_youtube_dpi_fallback_domain("evilgoogleusercontent.com"));
         assert!(!is_youtube_dpi_fallback_domain("discord.com"));
         assert!(!is_youtube_dpi_fallback_domain("gateway.discord.gg"));
         assert!(!is_youtube_dpi_fallback_domain("web.telegram.org"));
@@ -2340,5 +3415,198 @@ mod tests {
             (true, YoutubeFallbackTransition::EnteredLocalDpi("warp_pool_unhealthy"))
         );
         assert!(gate.is_in_local_dpi());
+    }
+
+    #[test]
+    fn test_detect_tun_loop_packet_catches_ciadpi_port_and_loopback() {
+        let tun_client = Ipv4Addr::new(10, 0, 0, 2);
+        let loopback = Ipv4Addr::LOCALHOST;
+        let loopback_alt = Ipv4Addr::new(127, 0, 1, 1);
+        let public_ip = Ipv4Addr::new(142, 250, 74, 206);
+
+        // Normal external flow passes untouched
+        assert_eq!(
+            detect_tun_loop_packet(tun_client, public_ip, Some(51234), Some(443), Some(19090)),
+            None
+        );
+
+        // Traffic to 127.0.0.1:<ciadpi_port> is flagged specifically as CiadpiLoopbackPort
+        assert_eq!(
+            detect_tun_loop_packet(tun_client, loopback, Some(51234), Some(19090), Some(19090)),
+            Some(TunLoopGuardHit::CiadpiLoopbackPort)
+        );
+
+        // Traffic from 127.0.0.1:<ciadpi_port> is also flagged as CiadpiLoopbackPort
+        assert_eq!(
+            detect_tun_loop_packet(loopback, tun_client, Some(19090), Some(51234), Some(19090)),
+            Some(TunLoopGuardHit::CiadpiLoopbackPort)
+        );
+
+        // Any other 127.0.0.0/8 loopback packet in TUN is still dropped as LoopbackPacket
+        assert_eq!(
+            detect_tun_loop_packet(tun_client, loopback_alt, Some(51234), Some(8080), Some(19090)),
+            Some(TunLoopGuardHit::LoopbackPacket)
+        );
+        assert_eq!(
+            detect_tun_loop_packet(loopback, public_ip, None, None, None),
+            Some(TunLoopGuardHit::LoopbackPacket)
+        );
+    }
+
+    #[test]
+    fn test_youtube_chain_gate_demotes_byedpi_to_local_dpi_to_warp_and_recovers() {
+        let t0 = Instant::now();
+        let mut gate = YoutubeChainGate::new(Duration::from_secs(30), Duration::from_secs(25), 2);
+        gate.sync_context("wifi_home", YoutubeRouteStage::ByeDpi, false);
+        assert_eq!(gate.stage(), YoutubeRouteStage::ByeDpi);
+
+        // 1st double zero-RX does not flip globally; 2nd demotes ByeDPI -> LocalDpi
+        assert_eq!(
+            gate.record_byedpi_double_zero_rx(t0 + Duration::from_secs(1), false),
+            YoutubeChainTransition::None
+        );
+        assert_eq!(
+            gate.record_byedpi_double_zero_rx(t0 + Duration::from_secs(2), false),
+            YoutubeChainTransition::Switched {
+                from: YoutubeRouteStage::ByeDpi,
+                to: YoutubeRouteStage::LocalDpi,
+                reason: "byedpi_double_zero_rx",
+            }
+        );
+        assert_eq!(gate.stage(), YoutubeRouteStage::LocalDpi);
+
+        // 2 consecutive LocalDpi failures demote LocalDpi -> Warp
+        assert_eq!(
+            gate.record_local_dpi_failure(t0 + Duration::from_secs(3), false, true),
+            YoutubeChainTransition::None
+        );
+        assert_eq!(
+            gate.record_local_dpi_failure(t0 + Duration::from_secs(4), false, true),
+            YoutubeChainTransition::Switched {
+                from: YoutubeRouteStage::LocalDpi,
+                to: YoutubeRouteStage::Warp,
+                reason: "local_dpi_failed",
+            }
+        );
+        assert_eq!(gate.stage(), YoutubeRouteStage::Warp);
+
+        // Blinking ByeDPI readiness resets healthy_since (no flapping)
+        assert_eq!(
+            gate.evaluate_for_flow(t0 + Duration::from_secs(10), true, true, false),
+            (YoutubeRouteStage::Warp, YoutubeChainTransition::None)
+        );
+        assert_eq!(
+            gate.evaluate_for_flow(t0 + Duration::from_secs(20), false, true, false),
+            (YoutubeRouteStage::Warp, YoutubeChainTransition::None)
+        );
+
+        // Continuous ByeDPI health starting at t=25s -> still held at t=45s (20s < 25s)
+        assert_eq!(
+            gate.evaluate_for_flow(t0 + Duration::from_secs(25), true, true, false),
+            (YoutubeRouteStage::Warp, YoutubeChainTransition::None)
+        );
+        assert_eq!(
+            gate.evaluate_for_flow(t0 + Duration::from_secs(45), true, true, false),
+            (YoutubeRouteStage::Warp, YoutubeChainTransition::None)
+        );
+
+        // At t=50s (48s >= 30s min_hold AND 25s >= 25s recovery_hold) -> recovers to ByeDPI
+        assert_eq!(
+            gate.evaluate_for_flow(t0 + Duration::from_secs(50), true, true, false),
+            (
+                YoutubeRouteStage::ByeDpi,
+                YoutubeChainTransition::Switched {
+                    from: YoutubeRouteStage::Warp,
+                    to: YoutubeRouteStage::ByeDpi,
+                    reason: "byedpi_recovered",
+                }
+            )
+        );
+    }
+
+    #[test]
+    fn test_youtube_chain_gate_local_only_never_uses_warp() {
+        let t0 = Instant::now();
+        let mut gate = YoutubeChainGate::new(Duration::from_secs(30), Duration::from_secs(25), 2);
+
+        // Even if saved route was "warp", local_only clamps base_route to ByeDpi
+        let base = YoutubeRouteStage::from_pref("warp", true);
+        assert_eq!(base, YoutubeRouteStage::ByeDpi);
+        gate.sync_context("wifi_home", base, true);
+
+        // Chain stages never include Warp when warp_allowed=false
+        assert_eq!(
+            ordered_youtube_stages(YoutubeRouteStage::ByeDpi, false),
+            vec![YoutubeRouteStage::ByeDpi, YoutubeRouteStage::LocalDpi]
+        );
+        assert_eq!(
+            ordered_youtube_stages(YoutubeRouteStage::LocalDpi, false),
+            vec![YoutubeRouteStage::LocalDpi]
+        );
+        assert_eq!(
+            ordered_youtube_stages(YoutubeRouteStage::ByeDpi, true),
+            vec![
+                YoutubeRouteStage::ByeDpi,
+                YoutubeRouteStage::LocalDpi,
+                YoutubeRouteStage::Warp,
+            ]
+        );
+
+        // ByeDPI unavailable -> demotes to LocalDpi
+        assert_eq!(
+            gate.record_byedpi_unavailable(t0, false),
+            YoutubeChainTransition::Switched {
+                from: YoutubeRouteStage::ByeDpi,
+                to: YoutubeRouteStage::LocalDpi,
+                reason: "byedpi_unavailable",
+            }
+        );
+
+        // Repeated LocalDpi failures NEVER enter Warp in local_only mode
+        assert_eq!(
+            gate.record_local_dpi_failure(t0 + Duration::from_secs(1), false, false),
+            YoutubeChainTransition::None
+        );
+        assert_eq!(
+            gate.record_local_dpi_failure(t0 + Duration::from_secs(2), false, false),
+            YoutubeChainTransition::None
+        );
+        assert_eq!(gate.stage(), YoutubeRouteStage::LocalDpi);
+    }
+
+    #[test]
+    fn test_youtube_chain_gate_ignores_stopping_and_resets_on_network_change() {
+        let t0 = Instant::now();
+        let mut gate = YoutubeChainGate::new(Duration::from_secs(30), Duration::from_secs(25), 2);
+        gate.sync_context("wifi_home", YoutubeRouteStage::ByeDpi, false);
+
+        // Stopping VPN/restarting engine must NOT be counted as ByeDPI failure
+        let stopping = is_tun_stopping(2, 1, false);
+        assert!(stopping);
+        assert_eq!(
+            gate.record_byedpi_unavailable(t0, stopping),
+            YoutubeChainTransition::None
+        );
+        assert_eq!(
+            gate.record_byedpi_double_zero_rx(t0 + Duration::from_secs(1), true),
+            YoutubeChainTransition::None
+        );
+        assert_eq!(
+            gate.record_byedpi_double_zero_rx(t0 + Duration::from_secs(2), true),
+            YoutubeChainTransition::None
+        );
+        assert_eq!(gate.stage(), YoutubeRouteStage::ByeDpi);
+
+        // Real unavailability demotes to LocalDpi; switching network resets back to ByeDpi
+        assert_eq!(
+            gate.record_byedpi_unavailable(t0 + Duration::from_secs(3), false),
+            YoutubeChainTransition::Switched {
+                from: YoutubeRouteStage::ByeDpi,
+                to: YoutubeRouteStage::LocalDpi,
+                reason: "byedpi_unavailable",
+            }
+        );
+        gate.sync_context("cell_mts", YoutubeRouteStage::ByeDpi, false);
+        assert_eq!(gate.stage(), YoutubeRouteStage::ByeDpi);
     }
 }

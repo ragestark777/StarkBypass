@@ -5,6 +5,7 @@ object StarkNativeBridge {
         System.loadLibrary("stark_bypass_lib")
     }
 
+    external fun nativeSetNativeLibDir(nativeLibDir: String)
     external fun nativeStartTun(service: StarkVpnService, tunFd: Int, filesDir: String): Boolean
     external fun nativeStopTun()
     external fun nativeStartTgProxy(filesDir: String): Boolean

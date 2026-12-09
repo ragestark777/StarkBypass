@@ -7,5 +7,8 @@ class MainActivity : TauriActivity() {
   override fun onCreate(savedInstanceState: Bundle?) {
     enableEdgeToEdge()
     super.onCreate(savedInstanceState)
+    applicationInfo.nativeLibraryDir?.let { dir ->
+      StarkNativeBridge.nativeSetNativeLibDir(dir)
+    }
   }
 }

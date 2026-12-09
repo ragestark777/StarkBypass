@@ -86,10 +86,10 @@ impl WarpTelemetrySummary {
         } else {
             "inactive"
         };
-        let route = if yt_route_pref == "local_dpi" {
-            "local_dpi"
-        } else {
-            "warp"
+        let route = match yt_route_pref {
+            "byedpi" => "byedpi",
+            "local_dpi" => "local_dpi",
+            _ => "warp",
         };
         let combos = if self.active_combos.is_empty() {
             "none".to_string()
@@ -1587,27 +1587,26 @@ impl WarpManager {
             drop(_edge_guard);
             self.refresh_summary_state();
 
-            if outcome.reason == "tx_without_rx" {
-                self.dead_tx_without_rx.fetch_add(1, Ordering::Relaxed);
-            } else if outcome.reason == "zero_rx_resets" {
-                self.dead_zero_rx_resets.fetch_add(1, Ordering::Relaxed);
-            } else if outcome.reason == "rx_closed"
-                && outcome.tx_bytes > 0
-                && !*shutdown_rx.borrow()
-            {
-                self.rx_closed_tracker
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .record_rx_closed(&network_key, outcome.uptime);
+            if !*shutdown_rx.borrow() {
+                if outcome.reason == "tx_without_rx" {
+                    self.dead_tx_without_rx.fetch_add(1, Ordering::Relaxed);
+                } else if outcome.reason == "zero_rx_resets" {
+                    self.dead_zero_rx_resets.fetch_add(1, Ordering::Relaxed);
+                } else if outcome.reason == "rx_closed" && outcome.tx_bytes > 0 {
+                    self.rx_closed_tracker
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .record_rx_closed(&network_key, outcome.uptime);
+                }
+                self.record_combo_outcome(
+                    &network_key,
+                    used_ep,
+                    &used_sni,
+                    outcome.useful_rx_bytes,
+                    outcome.uptime.as_secs(),
+                    outcome.reason,
+                );
             }
-            self.record_combo_outcome(
-                &network_key,
-                used_ep,
-                &used_sni,
-                outcome.useful_rx_bytes,
-                outcome.uptime.as_secs(),
-                outcome.reason,
-            );
 
             if !outcome.stalled || *shutdown_rx.borrow() || !self.enabled.load(Ordering::Relaxed) {
                 if let Some(h) = outcome.replacement_handle {

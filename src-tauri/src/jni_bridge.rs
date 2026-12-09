@@ -1,14 +1,32 @@
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use crate::db::Database;
 use crate::diagnostics;
 use crate::state::{AppState, NetworkContext};
 
 static GLOBAL_STATE: OnceLock<Arc<AppState>> = OnceLock::new();
+#[cfg_attr(not(unix), allow(dead_code))]
+static NATIVE_LIB_DIR: OnceLock<RwLock<Option<PathBuf>>> = OnceLock::new();
 
 #[cfg(target_os = "android")]
 static APP_HANDLE: OnceLock<tauri::AppHandle> = OnceLock::new();
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub fn set_native_lib_dir(dir: PathBuf) {
+    if dir.as_os_str().is_empty() {
+        return;
+    }
+    let holder = NATIVE_LIB_DIR.get_or_init(|| RwLock::new(None));
+    *holder.write().unwrap_or_else(|e| e.into_inner()) = Some(dir);
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+pub fn ciadpi_binary_path() -> Option<PathBuf> {
+    let holder = NATIVE_LIB_DIR.get()?;
+    let guard = holder.read().unwrap_or_else(|e| e.into_inner());
+    guard.as_ref().map(|dir| dir.join("libciadpi.so"))
+}
 
 pub fn init_shared_state(data_dir: PathBuf) -> Result<Arc<AppState>, String> {
     if let Some(existing) = GLOBAL_STATE.get() {
@@ -107,12 +125,12 @@ pub fn apply_network_change_if_needed(
         .get_network_youtube_route(&ctx.network_key)
         .ok()
         .flatten()
-        .filter(|v| v == "local_dpi" || v == "warp")
-        .unwrap_or_else(|| "warp".to_string());
+        .filter(|v| matches!(v.as_str(), "byedpi" | "local_dpi" | "warp"))
+        .unwrap_or_else(|| "byedpi".to_string());
     *state
         .youtube_route_pref
         .write()
-        .unwrap_or_else(|e| e.into_inner()) = saved_yt_route;
+        .unwrap_or_else(|e| e.into_inner()) = saved_yt_route.clone();
 
     let new_key = ctx.network_key.clone();
     crate::tls_verify::set_current_network_key(&new_key);
@@ -122,8 +140,21 @@ pub fn apply_network_change_if_needed(
             state.doh_resolver.on_network_changed(&new_key);
             state.tg_proxy.on_network_changed(&new_key);
         }
-        if state.tun_fd.load(std::sync::atomic::Ordering::SeqCst) >= 0 && state.warp.is_enabled() {
-            state.warp.on_network_changed(new_key);
+        if state.tun_fd.load(std::sync::atomic::Ordering::SeqCst) >= 0 {
+            if crate::auto_tuner::should_eagerly_start_warp(
+                state.is_local_only(),
+                state.warp.is_enabled(),
+                state.warp.is_discord_enabled(),
+                &saved_yt_route,
+            ) {
+                if state.warp.is_running() {
+                    state.warp.on_network_changed(new_key);
+                } else {
+                    state.warp.start_async(new_key);
+                }
+            } else if state.warp.is_running() {
+                state.warp.stop();
+            }
         }
     }
     true
@@ -173,6 +204,20 @@ mod android_jni {
                 let _ = env.exception_clear();
                 diagnostics::record("ERROR", "jni", format!("protectSocket({fd}) threw: {e}"));
                 false
+            }
+        }
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_com_starkbypass_app_StarkNativeBridge_nativeSetNativeLibDir(
+        mut env: JNIEnv,
+        _class: JClass,
+        native_lib_dir: JString,
+    ) {
+        if let Ok(dir) = env.get_string(&native_lib_dir) {
+            let dir_str: String = dir.into();
+            if !dir_str.trim().is_empty() {
+                set_native_lib_dir(PathBuf::from(dir_str));
             }
         }
     }
@@ -352,5 +397,15 @@ mod tests {
         assert_eq!(state.network.read().unwrap().network_key, "wifi_home");
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_native_lib_dir_resolves_libciadpi_path() {
+        set_native_lib_dir(PathBuf::from("/data/app/com.starkbypass.app/lib/arm64"));
+        let resolved = ciadpi_binary_path().expect("binary path must be set");
+        assert_eq!(
+            resolved,
+            PathBuf::from("/data/app/com.starkbypass.app/lib/arm64/libciadpi.so")
+        );
     }
 }

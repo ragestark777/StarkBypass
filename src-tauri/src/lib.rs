@@ -1,4 +1,5 @@
 mod auto_tuner;
+mod byedpi;
 mod commands;
 mod db;
 mod diagnostics;
@@ -50,7 +51,7 @@ pub fn run() {
         let data_dir = app
             .path()
             .app_data_dir()
-            .unwrap_or_else(|_| std::env::temp_dir().join("starkbypass"));
+            .map_err(|e| std::io::Error::other(format!("app_data_dir unavailable: {e}")))?;
 
         let shared = jni_bridge::init_shared_state(data_dir)
             .map_err(|e| std::io::Error::other(format!("init_shared_state failed: {e}")))?;
@@ -91,6 +92,13 @@ pub fn run() {
             commands::set_warp_enabled,
             commands::set_warp_profile,
             commands::set_warp_discord_enabled,
+            commands::set_local_only,
+            commands::get_byedpi_config,
+            commands::save_byedpi_params,
+            commands::reset_byedpi_params,
+            commands::export_byedpi_params,
+            commands::import_byedpi_params,
+            commands::delete_byedpi_preset,
             commands::set_quic_drop,
             commands::get_logs,
             commands::export_diagnostics,

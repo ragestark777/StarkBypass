@@ -22,6 +22,11 @@ import androidx.core.app.NotificationCompat
 
 class StarkVpnService : VpnService() {
 
+    internal sealed class AppFilterPlan {
+        data class AllowOnly(val allowedPackages: List<String>) : AppFilterPlan()
+        data class Disallow(val disallowedPackages: List<String>) : AppFilterPlan()
+    }
+
     companion object {
         const val ACTION_START = "com.starkbypass.app.ACTION_START_VPN"
         const val ACTION_STOP = "com.starkbypass.app.ACTION_STOP_VPN"
@@ -45,6 +50,51 @@ class StarkVpnService : VpnService() {
             "com.opera.browser",
             "com.microsoft.emmx"
         )
+
+        /**
+         * Builds the VpnService.Builder application filter while guaranteeing that `ownPackage`
+         * (and thus the separate `libciadpi.so` child process sharing our UID) is ALWAYS excluded
+         * from TUN in both `allow_selected` and `disallow_selected` modes.
+         */
+        internal fun buildAppFilterPlan(
+            splitMode: String,
+            packages: List<String>,
+            ownPackage: String,
+            userClearedAllow: Boolean,
+            defaultAllowPackages: List<String> = DEFAULT_ALLOW_PACKAGES
+        ): AppFilterPlan {
+            val selfPkg = ownPackage.trim()
+            if (splitMode == "disallow_selected") {
+                val disallowed = LinkedHashSet<String>()
+                if (selfPkg.isNotEmpty()) {
+                    disallowed.add(selfPkg)
+                }
+                for (raw in packages) {
+                    val pkg = raw.trim()
+                    if (pkg.isNotEmpty() && pkg != selfPkg) {
+                        disallowed.add(pkg)
+                    }
+                }
+                return AppFilterPlan.Disallow(disallowed.toList())
+            }
+
+            val source = if (packages.isEmpty() && !userClearedAllow) {
+                defaultAllowPackages
+            } else {
+                packages
+            }
+            val allowed = LinkedHashSet<String>()
+            for (raw in source) {
+                val pkg = raw.trim()
+                if (pkg.isNotEmpty() && pkg != selfPkg) {
+                    allowed.add(pkg)
+                }
+            }
+            if (allowed.isEmpty()) {
+                return AppFilterPlan.Disallow(if (selfPkg.isNotEmpty()) listOf(selfPkg) else emptyList())
+            }
+            return AppFilterPlan.AllowOnly(allowed.toList())
+        }
 
         private const val CHANNEL_ID = "starkbypass_vpn_channel"
         private const val NOTIF_ID = 1001
@@ -161,41 +211,52 @@ class StarkVpnService : VpnService() {
             builder.setMetered(false)
         }
 
-        if (splitMode == "disallow_selected") {
-            try {
-                builder.addDisallowedApplication(packageName)
-            } catch (_: PackageManager.NameNotFoundException) {
-            }
-            for (pkg in packages) {
-                if (pkg == packageName) continue
-                try {
-                    builder.addDisallowedApplication(pkg)
-                } catch (_: PackageManager.NameNotFoundException) {
+        val plan = buildAppFilterPlan(splitMode, packages, packageName, userClearedAllow)
+        when (plan) {
+            is AppFilterPlan.Disallow -> {
+                var selfExcluded = false
+                for (pkg in plan.disallowedPackages) {
+                    try {
+                        builder.addDisallowedApplication(pkg)
+                        if (pkg == packageName) {
+                            selfExcluded = true
+                        }
+                    } catch (e: PackageManager.NameNotFoundException) {
+                        if (pkg == packageName) {
+                            android.util.Log.e("StarkBypass", "Failed to exclude own package from TUN: ${e.message}")
+                        }
+                    }
+                }
+                if (!selfExcluded) {
+                    android.util.Log.e("StarkBypass", "Aborting VPN start: own package was not excluded from TUN")
+                    stopVpnTunnel(keepForeground = false)
+                    stopSelf()
+                    return
                 }
             }
-        } else {
-            val effectivePackages = if (packages.isEmpty() && !userClearedAllow) {
-                DEFAULT_ALLOW_PACKAGES
-            } else {
-                packages
-            }
-            var addedCount = 0
-            val addedNames = ArrayList<String>()
-            for (pkg in effectivePackages) {
-                if (pkg == packageName) continue
-                try {
-                    builder.addAllowedApplication(pkg)
-                    addedCount++
-                    addedNames.add(pkg)
-                } catch (_: PackageManager.NameNotFoundException) {
+            is AppFilterPlan.AllowOnly -> {
+                var addedCount = 0
+                val addedNames = ArrayList<String>()
+                for (pkg in plan.allowedPackages) {
+                    if (pkg == packageName) continue
+                    try {
+                        builder.addAllowedApplication(pkg)
+                        addedCount++
+                        addedNames.add(pkg)
+                    } catch (_: PackageManager.NameNotFoundException) {
+                    }
                 }
-            }
-            android.util.Log.i("StarkBypass", "VpnService Builder [allow_selected]: added $addedCount apps: $addedNames")
-            if (addedCount == 0) {
-                // Keep our own app out of TUN even if user cleared all allowed apps
-                try {
-                    builder.addDisallowedApplication(packageName)
-                } catch (_: PackageManager.NameNotFoundException) {
+                android.util.Log.i("StarkBypass", "VpnService Builder [allow_selected]: added $addedCount apps: $addedNames")
+                if (addedCount == 0) {
+                    // Keep our own UID (including ciadpi child process) out of TUN if no allowed apps are installed
+                    try {
+                        builder.addDisallowedApplication(packageName)
+                    } catch (e: PackageManager.NameNotFoundException) {
+                        android.util.Log.e("StarkBypass", "Aborting VPN start: cannot exclude own package: ${e.message}")
+                        stopVpnTunnel(keepForeground = false)
+                        stopSelf()
+                        return
+                    }
                 }
             }
         }
@@ -211,6 +272,9 @@ class StarkVpnService : VpnService() {
         isRunning = true
         notifyQuickSettingsTile()
 
+        applicationInfo.nativeLibraryDir?.let { dir ->
+            StarkNativeBridge.nativeSetNativeLibDir(dir)
+        }
         val ok = StarkNativeBridge.nativeStartTun(this, rawFd, filesDir.absolutePath)
         if (!ok) {
             stopVpnTunnel(keepForeground = false)

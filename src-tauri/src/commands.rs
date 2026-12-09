@@ -6,6 +6,7 @@ use tauri::Manager;
 use tauri::{AppHandle, State};
 
 use crate::auto_tuner::{self, AutoTuneReport, ServiceCheckResult};
+use crate::byedpi::{self, ByeDpiParamPreset, DEFAULT_CIADPI_PARAMS, MAX_SAVED_PRESETS};
 use crate::diagnostics;
 use crate::jni_bridge;
 use crate::socks5::{self, Socks5Target};
@@ -514,16 +515,16 @@ pub fn select_strategy(
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "Стратегия не найдена".to_string())?;
 
-    *state.active_strategy.write().unwrap_or_else(|e| e.into_inner()) = strat.clone();
+    let net = state.network.read().unwrap_or_else(|e| e.into_inner()).clone();
     state
         .db
         .set_setting("last_strategy_id", &strat.id)
         .map_err(|e| e.to_string())?;
-    let net = state.network.read().unwrap_or_else(|e| e.into_inner()).clone();
     state
         .db
         .bind_network_strategy(&net, &strat.id)
         .map_err(|e| e.to_string())?;
+    *state.active_strategy.write().unwrap_or_else(|e| e.into_inner()) = strat.clone();
 
     diagnostics::record(
         "INFO",
@@ -574,22 +575,84 @@ pub fn save_custom_strategy(
     Ok(state.snapshot())
 }
 
+fn validate_doh_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 256 {
+        return Err("Некорректная длина DoH-адреса (1..=256 символов)".to_string());
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("DoH-адрес не должен содержать пробелы или управляющие символы".to_string());
+    }
+    let Some(rest) = trimmed.strip_prefix("https://") else {
+        return Err("DoH адрес должен начинаться с https://".to_string());
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return Err("Некорректный хост DoH-сервера".to_string());
+    }
+    let host_only = if authority.starts_with('[') {
+        authority
+            .split_once(']')
+            .map(|(h, _)| h.trim_start_matches('['))
+            .unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    if host_only.is_empty()
+        || !host_only
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b':')
+    {
+        return Err("Некорректный хост DoH-сервера".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+fn sanitize_doh_url_for_log(url: &str) -> String {
+    let trimmed = url.trim();
+    if let Some(rest) = trimmed.strip_prefix("https://") {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        let host_part = authority.rsplit('@').next().unwrap_or(authority);
+        if !host_part.is_empty() {
+            return format!("https://{host_part}");
+        }
+    }
+    "<invalid-doh>".to_string()
+}
+
+fn validate_hybrid_host(raw: &str) -> Result<String, String> {
+    let host = raw.trim();
+    if host.is_empty() {
+        return Err("Укажите хост SOCKS5-сервера".to_string());
+    }
+    if host.len() > 253
+        || host.chars().any(|c| c.is_control() || c.is_whitespace())
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b':')
+    {
+        return Err("Некорректный хост SOCKS5-сервера".to_string());
+    }
+    Ok(host.to_string())
+}
+
 #[tauri::command]
 pub async fn set_doh_url(
     state: State<'_, Arc<AppState>>,
     url: String,
 ) -> Result<StatusSnapshot, String> {
-    let trimmed = url.trim().to_string();
-    if !trimmed.starts_with("https://") {
-        return Err("DoH адрес должен начинаться с https://".to_string());
-    }
-    *state.doh_url.write().unwrap_or_else(|e| e.into_inner()) = trimmed.clone();
-    state.doh_resolver.set_url(trimmed.clone()).await;
+    let trimmed = validate_doh_url(&url)?;
     state
         .db
         .set_setting("doh_url", &trimmed)
         .map_err(|e| e.to_string())?;
-    diagnostics::record("INFO", "doh", format!("DoH upstream changed to {trimmed}"));
+    *state.doh_url.write().unwrap_or_else(|e| e.into_inner()) = trimmed.clone();
+    state.doh_resolver.set_url(trimmed.clone()).await;
+    diagnostics::record(
+        "INFO",
+        "doh",
+        format!("DoH upstream changed to {}", sanitize_doh_url_for_log(&trimmed)),
+    );
     jni_bridge::emit_status_event();
     Ok(state.snapshot())
 }
@@ -624,40 +687,29 @@ pub fn save_hybrid_config(
     state: State<'_, Arc<AppState>>,
     mut config: HybridConfig,
 ) -> Result<StatusSnapshot, String> {
-    config.host = config.host.trim().to_string();
-    if config.host.is_empty() {
-        return Err("Укажите хост SOCKS5-сервера".to_string());
-    }
+    config.host = validate_hybrid_host(&config.host)?;
     if config.port == 0 {
         return Err("Порт SOCKS5 должен быть от 1 до 65535".to_string());
+    }
+    if config.username.len() > 255 || config.password.len() > 255 {
+        return Err("Логин или пароль SOCKS5 длиннее 255 байт".to_string());
     }
     if !matches!(config.route_mode.as_str(), "youtube_tg" | "tg_only" | "all_tun") {
         config.route_mode = "youtube_tg".to_string();
     }
 
+    let port_str = config.port.to_string();
+    let enabled_str = if config.enabled { "1" } else { "0" };
     state
         .db
-        .set_setting("hybrid_enabled", if config.enabled { "1" } else { "0" })
-        .map_err(|e| e.to_string())?;
-    state
-        .db
-        .set_setting("hybrid_host", &config.host)
-        .map_err(|e| e.to_string())?;
-    state
-        .db
-        .set_setting("hybrid_port", &config.port.to_string())
-        .map_err(|e| e.to_string())?;
-    state
-        .db
-        .set_setting("hybrid_username", &config.username)
-        .map_err(|e| e.to_string())?;
-    state
-        .db
-        .set_setting("hybrid_password", &config.password)
-        .map_err(|e| e.to_string())?;
-    state
-        .db
-        .set_setting("hybrid_route_mode", &config.route_mode)
+        .set_settings_batch(&[
+            ("hybrid_enabled", enabled_str),
+            ("hybrid_host", &config.host),
+            ("hybrid_port", &port_str),
+            ("hybrid_username", &config.username),
+            ("hybrid_password", &config.password),
+            ("hybrid_route_mode", &config.route_mode),
+        ])
         .map_err(|e| e.to_string())?;
 
     state
@@ -669,8 +721,8 @@ pub fn save_hybrid_config(
         "INFO",
         "hybrid",
         format!(
-            "Hybrid SOCKS5 config saved: enabled={}, server={}:{}, mode={}",
-            config.enabled, config.host, config.port, config.route_mode
+            "Hybrid SOCKS5 config saved: enabled={}, server=<redacted>, mode={}",
+            config.enabled, config.route_mode
         ),
     );
     jni_bridge::emit_status_event();
@@ -684,24 +736,24 @@ pub async fn test_hybrid_socks5(
     username: String,
     password: String,
 ) -> Result<HybridTestResult, String> {
-    let host_trimmed = host.trim();
-    if host_trimmed.is_empty() {
-        return Err("Укажите хост SOCKS5-сервера".to_string());
-    }
+    let host_trimmed = validate_hybrid_host(&host)?;
     if port == 0 {
         return Err("Порт SOCKS5 должен быть от 1 до 65535".to_string());
+    }
+    if username.len() > 255 || password.len() > 255 {
+        return Err("Логин или пароль SOCKS5 длиннее 255 байт".to_string());
     }
 
     let started = std::time::Instant::now();
     let target = Socks5Target::Domain("youtubei.googleapis.com".to_string(), 443);
-    match socks5::connect_via_socks5(host_trimmed, port, &username, &password, target).await {
+    match socks5::connect_via_socks5(&host_trimmed, port, &username, &password, target).await {
         Ok(stream) => {
             drop(stream);
             let latency_ms = started.elapsed().as_millis() as u64;
             diagnostics::record(
                 "INFO",
                 "hybrid",
-                format!("SOCKS5 test {host_trimmed}:{port} -> youtubei.googleapis.com:443 OK ({latency_ms} ms)"),
+                format!("SOCKS5 test <redacted> -> youtubei.googleapis.com:443 OK ({latency_ms} ms)"),
             );
             Ok(HybridTestResult {
                 ok: true,
@@ -714,7 +766,7 @@ pub async fn test_hybrid_socks5(
             diagnostics::record(
                 "WARN",
                 "hybrid",
-                format!("SOCKS5 test {host_trimmed}:{port} failed ({latency_ms} ms): {err}"),
+                format!("SOCKS5 test <redacted> failed ({latency_ms} ms): {err}"),
             );
             Ok(HybridTestResult {
                 ok: false,
@@ -807,17 +859,15 @@ pub async fn save_tg_proxy_config(
         cf_proxy_enabled,
         custom_cf_domain: custom_clean.clone(),
     };
+    let port_str = port.to_string();
+    let cf_str = if cf_proxy_enabled { "1" } else { "0" };
     state
         .db
-        .set_setting("tg_proxy_port", &port.to_string())
-        .map_err(|e| e.to_string())?;
-    state
-        .db
-        .set_setting("tg_proxy_cf_enabled", if cf_proxy_enabled { "1" } else { "0" })
-        .map_err(|e| e.to_string())?;
-    state
-        .db
-        .set_setting("tg_proxy_custom_cf", &custom_clean)
+        .set_settings_batch(&[
+            ("tg_proxy_port", &port_str),
+            ("tg_proxy_cf_enabled", cf_str),
+            ("tg_proxy_custom_cf", &custom_clean),
+        ])
         .map_err(|e| e.to_string())?;
 
     let was_running = state.tg_proxy.is_running();
@@ -879,7 +929,19 @@ pub fn set_warp_enabled(
     state.warp.set_enabled(enabled);
 
     let vpn_connected = *state.vpn_state.read().unwrap_or_else(|e| e.into_inner()) == VpnLifecycle::Connected;
-    if enabled && vpn_connected {
+    let yt_pref = state
+        .youtube_route_pref
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if vpn_connected
+        && auto_tuner::should_eagerly_start_warp(
+            state.is_local_only(),
+            enabled,
+            state.warp.is_discord_enabled(),
+            &yt_pref,
+        )
+    {
         let net_key = state.network.read().unwrap_or_else(|e| e.into_inner()).network_key.clone();
         state.warp.start_async(net_key);
     }
@@ -905,6 +967,29 @@ pub fn set_warp_discord_enabled(
     enabled: bool,
 ) -> Result<StatusSnapshot, String> {
     state.warp.set_discord_enabled(enabled);
+    let vpn_active = matches!(
+        *state.vpn_state.read().unwrap_or_else(|e| e.into_inner()),
+        VpnLifecycle::Connected | VpnLifecycle::Connecting
+    );
+    if vpn_active {
+        let yt_pref = state
+            .youtube_route_pref
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let should_run = auto_tuner::should_eagerly_start_warp(
+            state.is_local_only(),
+            state.warp.is_enabled(),
+            enabled,
+            &yt_pref,
+        );
+        if should_run && !state.warp.is_running() {
+            let net_key = state.network.read().unwrap_or_else(|e| e.into_inner()).network_key.clone();
+            state.warp.start_async(net_key);
+        } else if !should_run && state.warp.is_running() {
+            state.warp.stop();
+        }
+    }
     diagnostics::record(
         "INFO",
         "warp",
@@ -915,19 +1000,232 @@ pub fn set_warp_discord_enabled(
 }
 
 #[tauri::command]
+pub fn set_local_only(
+    state: State<'_, Arc<AppState>>,
+    enabled: bool,
+) -> Result<StatusSnapshot, String> {
+    state.set_local_only(enabled);
+    let vpn_active = matches!(
+        *state.vpn_state.read().unwrap_or_else(|e| e.into_inner()),
+        VpnLifecycle::Connected | VpnLifecycle::Connecting
+    );
+    if vpn_active {
+        if enabled {
+            if state.warp.is_running() {
+                state.warp.stop();
+            }
+        } else {
+            let yt_pref = state
+                .youtube_route_pref
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if auto_tuner::should_eagerly_start_warp(
+                false,
+                state.warp.is_enabled(),
+                state.warp.is_discord_enabled(),
+                &yt_pref,
+            ) && !state.warp.is_running()
+            {
+                let net_key = state
+                    .network
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .network_key
+                    .clone();
+                state.warp.start_async(net_key);
+            }
+        }
+    }
+    diagnostics::record("INFO", "byedpi", format!("Local-only mode (no WARP) set to {enabled}"));
+    jni_bridge::emit_status_event();
+    Ok(state.snapshot())
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ByeDpiConfigSnapshot {
+    pub params: String,
+    pub default_params: String,
+    pub presets: Vec<ByeDpiParamPreset>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ByeDpiImportResult {
+    pub imported_count: usize,
+    pub active_params: String,
+    pub presets: Vec<ByeDpiParamPreset>,
+    pub status: StatusSnapshot,
+}
+
+fn load_byedpi_presets(state: &AppState) -> Vec<ByeDpiParamPreset> {
+    state
+        .db
+        .get_setting("byedpi_presets")
+        .ok()
+        .flatten()
+        .and_then(|json| serde_json::from_str::<Vec<ByeDpiParamPreset>>(&json).ok())
+        .unwrap_or_default()
+}
+
+fn save_byedpi_presets(state: &AppState, presets: &[ByeDpiParamPreset]) -> Result<(), String> {
+    let capped: Vec<&ByeDpiParamPreset> = presets.iter().take(MAX_SAVED_PRESETS).collect();
+    let json = serde_json::to_string(&capped).map_err(|e| e.to_string())?;
+    state
+        .db
+        .set_setting("byedpi_presets", &json)
+        .map_err(|e| e.to_string())
+}
+
+async fn restart_byedpi_only_if_vpn_active(state: &AppState) {
+    let is_vpn_active = || {
+        matches!(
+            *state.vpn_state.read().unwrap_or_else(|e| e.into_inner()),
+            VpnLifecycle::Connected | VpnLifecycle::Connecting
+        )
+    };
+    if is_vpn_active() {
+        state.byedpi.stop_async().await;
+        if is_vpn_active() {
+            state.byedpi.start_async();
+        }
+    }
+}
+
+#[tauri::command]
+pub fn get_byedpi_config(state: State<'_, Arc<AppState>>) -> ByeDpiConfigSnapshot {
+    ByeDpiConfigSnapshot {
+        params: state.byedpi.params(),
+        default_params: DEFAULT_CIADPI_PARAMS.to_string(),
+        presets: load_byedpi_presets(state.inner()),
+    }
+}
+
+#[tauri::command]
+pub async fn save_byedpi_params(
+    state: State<'_, Arc<AppState>>,
+    params: String,
+) -> Result<StatusSnapshot, String> {
+    let trimmed = params.trim().to_string();
+    byedpi::validate_ciadpi_params(&trimmed)?;
+    state
+        .db
+        .set_setting("byedpi_params", &trimmed)
+        .map_err(|e| e.to_string())?;
+    state.byedpi.set_params(trimmed.clone());
+
+    let mut presets = load_byedpi_presets(state.inner());
+    if trimmed != DEFAULT_CIADPI_PARAMS && !presets.iter().any(|p| p.params == trimmed) {
+        presets.insert(
+            0,
+            ByeDpiParamPreset {
+                name: format!("Профиль {}", presets.len() + 1),
+                params: trimmed,
+            },
+        );
+        presets.truncate(MAX_SAVED_PRESETS);
+        let _ = save_byedpi_presets(state.inner(), &presets);
+    }
+
+    restart_byedpi_only_if_vpn_active(state.inner()).await;
+    diagnostics::record("INFO", "byedpi", "ByeDPI parameters updated");
+    jni_bridge::emit_status_event();
+    Ok(state.snapshot())
+}
+
+#[tauri::command]
+pub async fn reset_byedpi_params(state: State<'_, Arc<AppState>>) -> Result<StatusSnapshot, String> {
+    state
+        .db
+        .set_setting("byedpi_params", DEFAULT_CIADPI_PARAMS)
+        .map_err(|e| e.to_string())?;
+    state.byedpi.set_params(DEFAULT_CIADPI_PARAMS.to_string());
+    restart_byedpi_only_if_vpn_active(state.inner()).await;
+    diagnostics::record("INFO", "byedpi", "ByeDPI parameters reset to default");
+    jni_bridge::emit_status_event();
+    Ok(state.snapshot())
+}
+
+#[tauri::command]
+pub fn export_byedpi_params(state: State<'_, Arc<AppState>>) -> Result<String, String> {
+    let active = state.byedpi.params();
+    let presets = load_byedpi_presets(state.inner());
+    byedpi::export_byedpi_params_bundle(&active, &presets)
+}
+
+#[tauri::command]
+pub async fn import_byedpi_params(
+    state: State<'_, Arc<AppState>>,
+    content: String,
+) -> Result<ByeDpiImportResult, String> {
+    let bundle = byedpi::parse_byedpi_params_import(&content)?;
+    let mut presets = load_byedpi_presets(state.inner());
+    let mut imported_count = 0usize;
+    for item in bundle.presets {
+        if !presets.iter().any(|p| p.params == item.params) {
+            presets.insert(0, item);
+            imported_count += 1;
+        }
+    }
+    presets.truncate(MAX_SAVED_PRESETS);
+    save_byedpi_presets(state.inner(), &presets)?;
+
+    let active_params = bundle.active_params;
+    if !active_params.is_empty() {
+        state
+            .db
+            .set_setting("byedpi_params", &active_params)
+            .map_err(|e| e.to_string())?;
+        state.byedpi.set_params(active_params.clone());
+        restart_byedpi_only_if_vpn_active(state.inner()).await;
+    }
+
+    diagnostics::record(
+        "INFO",
+        "byedpi",
+        format!("Imported ByeDPI params (new_presets={imported_count})"),
+    );
+    jni_bridge::emit_status_event();
+    Ok(ByeDpiImportResult {
+        imported_count,
+        active_params: state.byedpi.params(),
+        presets,
+        status: state.snapshot(),
+    })
+}
+
+#[tauri::command]
+pub fn delete_byedpi_preset(
+    state: State<'_, Arc<AppState>>,
+    params: String,
+) -> Result<Vec<ByeDpiParamPreset>, String> {
+    let mut presets = load_byedpi_presets(state.inner());
+    presets.retain(|p| p.params != params);
+    save_byedpi_presets(state.inner(), &presets)?;
+    Ok(presets)
+}
+
+#[tauri::command]
 pub fn set_quic_drop(
     state: State<'_, Arc<AppState>>,
     enabled: bool,
 ) -> Result<StatusSnapshot, String> {
-    let strat_id = {
-        let mut strat = state.active_strategy.write().unwrap_or_else(|e| e.into_inner());
-        strat.quic_drop = enabled;
-        strat.id.clone()
-    };
+    let strat_id = state
+        .active_strategy
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .id
+        .clone();
     state
         .db
         .set_strategy_quic_drop(&strat_id, enabled)
         .map_err(|e| e.to_string())?;
+    state
+        .active_strategy
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .quic_drop = enabled;
     diagnostics::record("INFO", "dpi", format!("Quick QUIC UDP:443 drop set to {enabled}"));
     jni_bridge::emit_status_event();
     Ok(state.snapshot())
@@ -953,7 +1251,9 @@ fn build_diagnostics_text(state: &AppState) -> String {
         _ => "auto (Авто)",
     };
     let quic_mode = if snap.quic_drop { "Drop" } else { "Allow" };
-    let direction = if snap.warp.enabled {
+    let direction = if snap.local_only {
+        "Только локально (ByeDPI -> Локальный DPI, без WARP)"
+    } else if snap.warp.enabled {
         "Туннель (WARP)"
     } else {
         "Direct (Локальный DPI)"
@@ -1004,6 +1304,51 @@ fn build_diagnostics_text(state: &AppState) -> String {
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
+    let effective_yt_route = match snap.byedpi.active_yt_route.as_str() {
+        "byedpi" => "byedpi",
+        "local_dpi" => "local_dpi",
+        "warp" if !snap.local_only => "warp",
+        _ => match yt_route_pref.as_str() {
+            "local_dpi" => "local_dpi",
+            "warp" if !snap.local_only => "warp",
+            _ => "byedpi",
+        },
+    };
+    let yt_switch_reason = if snap.byedpi.last_yt_switch_reason.is_empty() {
+        "initial"
+    } else {
+        snap.byedpi.last_yt_switch_reason.as_str()
+    };
+    let ciadpi_port_hits = state.byedpi.tun_ciadpi_port_hits();
+    let local_only_line = if snap.local_only {
+        format!(
+            "Local Only: local_only=true, closed_without_response={}",
+            snap.byedpi.local_only_failed_flows
+        )
+    } else {
+        "Local Only: local_only=false".to_string()
+    };
+    lines.extend([
+        format!(
+            "ByeDPI (ciadpi): running={}, state={:?}, version={}, restarts={}, flows_routed={}, flows_fallback={}, tun_loop_packets={} (ciadpi_port_hits={})",
+            snap.byedpi.running,
+            snap.byedpi.state,
+            snap.byedpi.version,
+            snap.byedpi.restart_count,
+            snap.byedpi.flows_routed,
+            snap.byedpi.flows_fallback,
+            snap.byedpi.tun_loop_packets,
+            ciadpi_port_hits
+        ),
+        format!(
+            "YouTube Route: yt_route={} (reason={}, saved={})",
+            effective_yt_route, yt_switch_reason, yt_route_pref
+        ),
+        local_only_line,
+    ]);
+    if let Some(err) = snap.byedpi.last_error.as_deref().filter(|s| !s.is_empty()) {
+        lines.push(format!("ByeDPI Last Error: {err}"));
+    }
     lines.extend([
         format!(
             "WARP Counters: RX={} bytes, TX={} bytes, dedup={} bytes",
@@ -1015,7 +1360,7 @@ fn build_diagnostics_text(state: &AppState) -> String {
             "TUN Counters: RX={} bytes ({} B/s), TX={} bytes ({} B/s)",
             snap.rx_total, snap.rx_bytes_per_sec, snap.tx_total, snap.tx_bytes_per_sec
         ),
-        format!("DoH: {}", snap.doh_url),
+        format!("DoH: {}", sanitize_doh_url_for_log(&snap.doh_url)),
         format!("Split Mode: {}", snap.split_tunnel_mode),
         format!(
             "TG Proxy: running={}, port={}, conns={}, up={} bytes, down={} bytes",
@@ -1081,5 +1426,70 @@ pub async fn share_diagnostics(
     {
         let _ = (app, snap, text);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::byedpi::CIADPI_VERSION_TAG;
+    use crate::db::Database;
+
+    #[test]
+    fn test_build_diagnostics_text_includes_byedpi_yt_route_and_local_only() {
+        let db = Arc::new(Database::open_in_memory().expect("in-memory db"));
+        let state = AppState::new(db);
+        state.byedpi.record_flow_routed();
+        state.byedpi.record_flow_routed();
+        state.byedpi.record_flow_fallback();
+        state.byedpi.record_tun_loop_packet(true);
+        state.byedpi.set_active_yt_route("local_dpi", "byedpi_double_zero_rx");
+
+        let text_default = build_diagnostics_text(&state);
+        assert!(text_default.contains(&format!(
+            "ByeDPI (ciadpi): running=false, state=Stopped, version={CIADPI_VERSION_TAG}, restarts=0, flows_routed=2, flows_fallback=1, tun_loop_packets=1 (ciadpi_port_hits=1)"
+        )));
+        assert!(text_default.contains("yt_route=local_dpi (reason=byedpi_double_zero_rx"));
+        assert!(text_default.contains("Local Only: local_only=false"));
+        assert!(!text_default.contains("closed_without_response="));
+
+        // Enable local_only and verify closed_without_response counter is emitted
+        state.set_local_only(true);
+        state.byedpi.record_local_only_failed_flow();
+        state.byedpi.record_local_only_failed_flow();
+        state.byedpi.set_active_yt_route("warp", "previous_state");
+
+        let text_local = build_diagnostics_text(&state);
+        assert!(text_local.contains("Local Only: local_only=true, closed_without_response=2"));
+        // Even if active_yt_route held "warp", local_only clamps reported yt_route away from warp
+        assert!(!text_local.contains("YouTube Route: yt_route=warp"));
+    }
+
+    #[test]
+    fn test_doh_url_validation_and_redaction_strips_tokens_and_userinfo() {
+        assert!(validate_doh_url("https://1.1.1.1/dns-query").is_ok());
+        assert!(validate_doh_url("http://1.1.1.1/dns-query").is_err());
+        assert!(validate_doh_url("https://user:pass@1.1.1.1/dns-query").is_err());
+        assert!(validate_doh_url("https://1.1.1.1/dns-query\nINJECTED").is_err());
+        assert!(validate_doh_url(&format!("https://1.1.1.1/{}", "a".repeat(260))).is_err());
+
+        assert_eq!(
+            sanitize_doh_url_for_log("https://dns.nextdns.io/abc123profile?token=secret"),
+            "https://dns.nextdns.io"
+        );
+        assert_eq!(
+            sanitize_doh_url_for_log("https://user:pass@dns.example.com/path"),
+            "https://dns.example.com"
+        );
+    }
+
+    #[test]
+    fn test_validate_hybrid_host_rejects_control_chars_and_oversized() {
+        assert!(validate_hybrid_host("127.0.0.1").is_ok());
+        assert!(validate_hybrid_host("proxy.example.com").is_ok());
+        assert!(validate_hybrid_host("").is_err());
+        assert!(validate_hybrid_host("proxy.example.com\nFAKE").is_err());
+        assert!(validate_hybrid_host("host with spaces").is_err());
+        assert!(validate_hybrid_host(&"a".repeat(254)).is_err());
     }
 }

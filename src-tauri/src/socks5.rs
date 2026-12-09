@@ -15,6 +15,14 @@ pub enum Socks5Target {
     Ipv4(Ipv4Addr, u16),
 }
 
+fn format_proxy_addr_for_error(addr: SocketAddr) -> String {
+    if addr.ip().is_loopback() {
+        format!("{}:<port>", addr.ip())
+    } else {
+        addr.to_string()
+    }
+}
+
 /// Connects to `proxy_host:proxy_port` using a TUN-protected socket (`protect_socket`)
 /// and performs an RFC 1928 SOCKS5 `CONNECT` (with optional RFC 1929 username/password auth).
 pub async fn connect_via_socks5(
@@ -50,10 +58,11 @@ pub async fn connect_via_socks5(
         return Err("protect_socket вернул false для SOCKS5".to_string());
     }
 
+    let safe_proxy_label = format_proxy_addr_for_error(proxy_addr);
     let mut stream = tokio::time::timeout(Duration::from_secs(4), sock.connect(proxy_addr))
         .await
-        .map_err(|_| format!("Таймаут подключения к SOCKS5 {proxy_addr}"))?
-        .map_err(|e| format!("Не удалось подключиться к SOCKS5 {proxy_addr}: {e}"))?;
+        .map_err(|_| format!("Таймаут подключения к SOCKS5 {safe_proxy_label}"))?
+        .map_err(|e| format!("Не удалось подключиться к SOCKS5 {safe_proxy_label}: {e}"))?;
     let _ = stream.set_nodelay(true);
 
     // RFC 1928 Greeting
@@ -63,14 +72,13 @@ pub async fn connect_via_socks5(
     } else {
         &[0x05, 0x01, 0x00]
     };
-    stream
-        .write_all(greeting)
-        .await
-        .map_err(|e| format!("SOCKS5 greeting write err: {e}"))?;
-    stream
-        .flush()
-        .await
-        .map_err(|e| format!("SOCKS5 greeting flush err: {e}"))?;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        stream.write_all(greeting).await?;
+        stream.flush().await
+    })
+    .await
+    .map_err(|_| "SOCKS5 greeting write timeout".to_string())?
+    .map_err(|e| format!("SOCKS5 greeting write err: {e}"))?;
 
     let mut method_resp = [0u8; 2];
     tokio::time::timeout(Duration::from_secs(3), stream.read_exact(&mut method_resp))
@@ -99,14 +107,13 @@ pub async fn connect_via_socks5(
             auth_req.extend_from_slice(u_bytes);
             auth_req.push(p_bytes.len() as u8);
             auth_req.extend_from_slice(p_bytes);
-            stream
-                .write_all(&auth_req)
-                .await
-                .map_err(|e| format!("SOCKS5 auth write err: {e}"))?;
-            stream
-                .flush()
-                .await
-                .map_err(|e| format!("SOCKS5 auth flush err: {e}"))?;
+            tokio::time::timeout(Duration::from_secs(3), async {
+                stream.write_all(&auth_req).await?;
+                stream.flush().await
+            })
+            .await
+            .map_err(|_| "SOCKS5 auth write timeout".to_string())?
+            .map_err(|e| format!("SOCKS5 auth write err: {e}"))?;
 
             let mut auth_resp = [0u8; 2];
             tokio::time::timeout(Duration::from_secs(3), stream.read_exact(&mut auth_resp))
@@ -145,14 +152,13 @@ pub async fn connect_via_socks5(
         }
     }
 
-    stream
-        .write_all(&req)
-        .await
-        .map_err(|e| format!("SOCKS5 CONNECT write err: {e}"))?;
-    stream
-        .flush()
-        .await
-        .map_err(|e| format!("SOCKS5 CONNECT flush err: {e}"))?;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        stream.write_all(&req).await?;
+        stream.flush().await
+    })
+    .await
+    .map_err(|_| "SOCKS5 CONNECT write timeout".to_string())?
+    .map_err(|e| format!("SOCKS5 CONNECT write err: {e}"))?;
 
     let mut hdr = [0u8; 4];
     tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut hdr))
@@ -178,38 +184,76 @@ pub async fn connect_via_socks5(
         return Err(format!("SOCKS5 CONNECT ошибка 0x{:02x} ({reason})", hdr[1]));
     }
 
-    // Consume BND.ADDR + BND.PORT
-    match hdr[3] {
-        0x01 => {
-            let mut rest = [0u8; 6];
-            stream
-                .read_exact(&mut rest)
-                .await
-                .map_err(|e| format!("SOCKS5 bind IPv4 read err: {e}"))?;
+    // Consume BND.ADDR + BND.PORT with an explicit timeout so a stalled proxy cannot leak tasks/FDs
+    tokio::time::timeout(Duration::from_secs(4), async {
+        match hdr[3] {
+            0x01 => {
+                let mut rest = [0u8; 6];
+                stream
+                    .read_exact(&mut rest)
+                    .await
+                    .map_err(|e| format!("SOCKS5 bind IPv4 read err: {e}"))
+            }
+            0x03 => {
+                let mut len_buf = [0u8; 1];
+                stream
+                    .read_exact(&mut len_buf)
+                    .await
+                    .map_err(|e| format!("SOCKS5 bind domain len read err: {e}"))?;
+                let mut rest = vec![0u8; len_buf[0] as usize + 2];
+                stream
+                    .read_exact(&mut rest)
+                    .await
+                    .map_err(|e| format!("SOCKS5 bind domain read err: {e}"))
+            }
+            0x04 => {
+                let mut rest = [0u8; 18];
+                stream
+                    .read_exact(&mut rest)
+                    .await
+                    .map_err(|e| format!("SOCKS5 bind IPv6 read err: {e}"))
+            }
+            other => Err(format!("SOCKS5 неизвестный ATYP в ответе: 0x{other:02x}")),
         }
-        0x03 => {
-            let mut len_buf = [0u8; 1];
-            stream
-                .read_exact(&mut len_buf)
-                .await
-                .map_err(|e| format!("SOCKS5 bind domain len read err: {e}"))?;
-            let mut rest = vec![0u8; len_buf[0] as usize + 2];
-            stream
-                .read_exact(&mut rest)
-                .await
-                .map_err(|e| format!("SOCKS5 bind domain read err: {e}"))?;
-        }
-        0x04 => {
-            let mut rest = [0u8; 18];
-            stream
-                .read_exact(&mut rest)
-                .await
-                .map_err(|e| format!("SOCKS5 bind IPv6 read err: {e}"))?;
-        }
-        other => {
-            return Err(format!("SOCKS5 неизвестный ATYP в ответе: 0x{other:02x}"));
-        }
-    }
+    })
+    .await
+    .map_err(|_| "SOCKS5 bind reply timeout".to_string())??;
 
     Ok(stream)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn test_format_proxy_addr_redacts_loopback_port() {
+        let loop_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 41234));
+        assert_eq!(format_proxy_addr_for_error(loop_addr), "127.0.0.1:<port>");
+        let ext_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 7), 1080));
+        assert_eq!(format_proxy_addr_for_error(ext_addr), "198.51.100.7:1080");
+    }
+
+    #[tokio::test]
+    async fn test_connect_via_socks5_redacts_loopback_port_on_connect_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let closed_port = listener.local_addr().expect("addr").port();
+        drop(listener);
+
+        let err = connect_via_socks5(
+            "127.0.0.1",
+            closed_port,
+            "",
+            "",
+            Socks5Target::Ipv4(Ipv4Addr::new(1, 1, 1, 1), 443),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            !err.contains(&closed_port.to_string()),
+            "loopback port must not leak into error: {err}"
+        );
+        assert!(err.contains("127.0.0.1:<port>"));
+    }
 }

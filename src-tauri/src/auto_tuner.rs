@@ -16,7 +16,8 @@ use crate::diagnostics;
 use crate::doh_resolver::DohResolver;
 use crate::dpi_engine;
 use crate::jni_bridge;
-use crate::state::{AppState, DpiStrategy};
+use crate::socks5::{self, Socks5Target};
+use crate::state::{AppState, DpiStrategy, VpnLifecycle};
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -35,6 +36,8 @@ pub struct AutoTuneReport {
     pub avg_latency_ms: u64,
     pub passed_targets: usize,
     pub total_targets: usize,
+    pub youtube_route: String,
+    pub byedpi_passed: bool,
     pub services: Vec<ServiceCheckResult>,
 }
 
@@ -92,31 +95,60 @@ const YOUTUBE_DIRECT_TARGETS: &[TargetSpec] = &[
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum YoutubeRouteDecision {
-    Warp,
+    ByeDpi,
     LocalDpi,
+    Warp,
 }
 
 impl YoutubeRouteDecision {
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Warp => "warp",
+            Self::ByeDpi => "byedpi",
             Self::LocalDpi => "local_dpi",
+            Self::Warp => "warp",
         }
     }
 }
 
-/// Pure decision function for YouTube routing in `auto` mode based on direct local DPI
-/// reachability of `redirector.googlevideo.com` + `i.ytimg.com` and current WARP health.
+/// Pure decision function for YouTube routing priority:
+/// `ByeDPI -> built-in LocalDPI -> WARP` (and never `WARP` when `local_only` is enabled).
 pub fn decide_youtube_route_for_network(
+    yt_video_byedpi_ok: bool,
+    yt_preview_byedpi_ok: bool,
     yt_video_direct_ok: bool,
     yt_preview_direct_ok: bool,
     warp_healthy: bool,
+    local_only: bool,
 ) -> YoutubeRouteDecision {
-    if !warp_healthy && yt_video_direct_ok && yt_preview_direct_ok {
-        YoutubeRouteDecision::LocalDpi
-    } else {
-        YoutubeRouteDecision::Warp
+    if yt_video_byedpi_ok && yt_preview_byedpi_ok {
+        return YoutubeRouteDecision::ByeDpi;
     }
+    if yt_video_direct_ok && yt_preview_direct_ok {
+        return YoutubeRouteDecision::LocalDpi;
+    }
+    if local_only {
+        return YoutubeRouteDecision::LocalDpi;
+    }
+    let _ = warp_healthy;
+    YoutubeRouteDecision::Warp
+}
+
+/// Decides whether WARP/MASQUE workers should start eagerly on VPN connect or network switch.
+/// When `youtube_route == "byedpi"` (and Discord WARP is off), WARP stays idle to save battery
+/// and traffic, while remaining launchable on fallback unless `local_only` is enabled.
+pub fn should_eagerly_start_warp(
+    local_only: bool,
+    warp_enabled: bool,
+    warp_discord_enabled: bool,
+    yt_route_pref: &str,
+) -> bool {
+    if local_only || !warp_enabled {
+        return false;
+    }
+    if yt_route_pref == "byedpi" && !warp_discord_enabled {
+        return false;
+    }
+    true
 }
 
 const QUICK_SERVICES: &[TargetSpec] = &[
@@ -205,21 +237,81 @@ pub async fn run_auto_tune(state: Arc<AppState>) -> Result<AutoTuneReport, Strin
     }
 
     let doh = state.doh_resolver.clone();
-    let warp_active = state.warp.is_enabled();
-    let discord_via_warp = state.warp.is_discord_enabled();
+    let local_only = state.is_local_only();
+    let warp_active = !local_only && state.warp.is_enabled();
+    let discord_via_warp = !local_only && state.warp.is_discord_enabled();
     let base_targets = filter_tune_targets(warp_active, discord_via_warp);
     let skipped = TUNE_TARGETS.len().saturating_sub(base_targets.len());
     let active_targets = collect_tune_targets_with_yt_direct(warp_active, discord_via_warp);
     let resolved = resolve_targets(&doh, &active_targets).await;
 
+    // Step 1 for YouTube: probe redirector.googlevideo.com and i.ytimg.com in parallel via ByeDPI first
+    let vpn_active = matches!(
+        *state.vpn_state.read().unwrap_or_else(|e| e.into_inner()),
+        VpnLifecycle::Connected | VpnLifecycle::Connecting
+    );
+    let mut temp_started_byedpi = false;
+    let byedpi_port = if let Some(p) = state.byedpi.listen_port() {
+        Some(p)
+    } else if jni_bridge::ciadpi_binary_path().is_some_and(|p| p.is_file()) {
+        if !vpn_active {
+            temp_started_byedpi = true;
+        }
+        state.byedpi.start_async();
+        if state.byedpi.wait_until_ready(Duration::from_millis(2500)).await {
+            state.byedpi.listen_port()
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let (yt_video_byedpi_ms, yt_preview_byedpi_ms) = if let Some(port) = byedpi_port {
+        let video_ip = resolved
+            .iter()
+            .find(|(_, host, _)| *host == "redirector.googlevideo.com")
+            .and_then(|(_, _, ip)| *ip);
+        let preview_ip = resolved
+            .iter()
+            .find(|(_, host, _)| *host == "i.ytimg.com")
+            .and_then(|(_, _, ip)| *ip);
+        let (v_ms, p_ms) = tokio::join!(
+            async {
+                match video_ip {
+                    Some(ip) => probe_tls_and_http_via_byedpi(ip, "redirector.googlevideo.com", port).await,
+                    None => None,
+                }
+            },
+            async {
+                match preview_ip {
+                    Some(ip) => probe_tls_and_http_via_byedpi(ip, "i.ytimg.com", port).await,
+                    None => None,
+                }
+            }
+        );
+        (v_ms, p_ms)
+    } else {
+        (None, None)
+    };
+    if temp_started_byedpi {
+        state.byedpi.stop_async().await;
+    }
+    let yt_video_byedpi_ok = yt_video_byedpi_ms.is_some();
+    let yt_preview_byedpi_ok = yt_preview_byedpi_ms.is_some();
+    let byedpi_passed = yt_video_byedpi_ok && yt_preview_byedpi_ok;
+
     diagnostics::record(
         "INFO",
         "autotune",
         format!(
-            "Starting parallel TLS+HTTP auto-tune across {} strategies and {} targets (skipped {} WARP-routed, +direct YouTube probes)",
+            "Starting parallel TLS+HTTP auto-tune across {} strategies and {} targets (skipped {} WARP-routed, local_only={}, byedpi_yt=video:{}/preview:{})",
             strategies.len(),
             active_targets.len(),
-            skipped
+            skipped,
+            local_only,
+            yt_video_byedpi_ok,
+            yt_preview_byedpi_ok
         ),
     );
 
@@ -285,10 +377,14 @@ pub async fn run_auto_tune(state: Arc<AppState>) -> Result<AutoTuneReport, Strin
         .iter()
         .any(|s| s.host == "redirector.googlevideo.com" && s.ok);
     let yt_preview_direct_ok = services.iter().any(|s| s.host == "i.ytimg.com" && s.ok);
+    let warp_healthy = !local_only && state.warp.is_ready();
     let yt_route = decide_youtube_route_for_network(
+        yt_video_byedpi_ok,
+        yt_preview_byedpi_ok,
         yt_video_direct_ok,
         yt_preview_direct_ok,
-        state.warp.is_ready(),
+        warp_healthy,
+        local_only,
     );
     let _ = state
         .db
@@ -297,6 +393,27 @@ pub async fn run_auto_tune(state: Arc<AppState>) -> Result<AutoTuneReport, Strin
         .youtube_route_pref
         .write()
         .unwrap_or_else(|e| e.into_inner()) = yt_route.as_str().to_string();
+    state
+        .byedpi
+        .set_active_yt_route(yt_route.as_str(), "auto_tune");
+
+    // Save battery & traffic: when ByeDPI passed for YouTube and Discord doesn't need WARP, stop idle WARP workers
+    if vpn_active
+        && !should_eagerly_start_warp(
+            local_only,
+            state.warp.is_enabled(),
+            state.warp.is_discord_enabled(),
+            yt_route.as_str(),
+        )
+        && state.warp.is_running()
+    {
+        state.warp.stop();
+        diagnostics::record(
+            "INFO",
+            "autotune",
+            "Stopped idle WARP workers because ByeDPI passed YouTube probe",
+        );
+    }
 
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -322,12 +439,14 @@ pub async fn run_auto_tune(state: Arc<AppState>) -> Result<AutoTuneReport, Strin
         "INFO",
         "autotune",
         format!(
-            "Selected '{}' ({}/{} ok, avg {} ms, yt_route={}, yt_direct=video:{}/preview:{}) for network {}",
+            "Selected '{}' ({}/{} ok, avg {} ms, yt_route={}, byedpi=video:{}/preview:{}, direct=video:{}/preview:{}) for network {}",
             best_strat.name,
             passed,
             active_targets.len(),
             if avg_ms == u64::MAX { 0 } else { avg_ms },
             yt_route.as_str(),
+            yt_video_byedpi_ok,
+            yt_preview_byedpi_ok,
             yt_video_direct_ok,
             yt_preview_direct_ok,
             net.display_name
@@ -340,6 +459,8 @@ pub async fn run_auto_tune(state: Arc<AppState>) -> Result<AutoTuneReport, Strin
         avg_latency_ms: if avg_ms == u64::MAX { 0 } else { avg_ms },
         passed_targets: passed,
         total_targets: active_targets.len(),
+        youtube_route: yt_route.as_str().to_string(),
+        byedpi_passed,
         services,
     })
 }
@@ -406,6 +527,84 @@ async fn resolve_a_via_doh(doh: &DohResolver, host: &str) -> Option<Ipv4Addr> {
     let query = build_dns_a_query(host);
     let resp = doh.resolve_wire(&query).await?;
     extract_first_a_record(&resp)
+}
+
+async fn probe_tls_and_http_via_byedpi(
+    ip: Ipv4Addr,
+    sni_host: &str,
+    byedpi_port: u16,
+) -> Option<u64> {
+    let start = Instant::now();
+    let tcp = match socks5::connect_via_socks5(
+        "127.0.0.1",
+        byedpi_port,
+        "",
+        "",
+        Socks5Target::Ipv4(ip, 443),
+    )
+    .await
+    {
+        Ok(s) => s,
+        Err(e) => {
+            diagnostics::record(
+                "WARN",
+                "autotune",
+                format!("{sni_host} [byedpi] socks5 connect err: {e}"),
+            );
+            return None;
+        }
+    };
+
+    let server_name = ServerName::try_from(sni_host.to_string()).ok()?;
+    let connector = TlsConnector::from(get_tls_config());
+    let mut tls_stream = match tokio::time::timeout(
+        Duration::from_millis(4500),
+        connector.connect(server_name, tcp),
+    )
+    .await
+    {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => {
+            diagnostics::record(
+                "WARN",
+                "autotune",
+                format!("{sni_host} [byedpi] TLS handshake err: {e}"),
+            );
+            return None;
+        }
+        Err(_) => {
+            diagnostics::record(
+                "WARN",
+                "autotune",
+                format!("{sni_host} [byedpi] TLS handshake timeout"),
+            );
+            return None;
+        }
+    };
+
+    let req = format!(
+        "HEAD / HTTP/1.1\r\nHost: {sni_host}\r\nUser-Agent: StarkBypass/1.0\r\nConnection: close\r\n\r\n"
+    );
+    if tls_stream.write_all(req.as_bytes()).await.is_err() {
+        return None;
+    }
+    let _ = tls_stream.flush().await;
+
+    let mut resp_buf = [0u8; 64];
+    let n = match tokio::time::timeout(Duration::from_millis(3000), tls_stream.read(&mut resp_buf))
+        .await
+    {
+        Ok(Ok(n)) => n,
+        _ => return None,
+    };
+
+    if n >= 5 && resp_buf[..n].starts_with(b"HTTP/") {
+        let elapsed = start.elapsed().as_millis() as u64;
+        diagnostics::record("INFO", "autotune", format!("{sni_host} [byedpi] OK in {elapsed}ms"));
+        Some(elapsed)
+    } else {
+        None
+    }
 }
 
 async fn probe_tls_and_http(
@@ -700,25 +899,49 @@ mod tests {
 
     #[test]
     fn test_decide_youtube_route_for_network() {
-        // WARP healthy -> stay on WARP
+        // ByeDPI works -> ByeDPI always wins (even if WARP and direct DPI also work)
         assert_eq!(
-            decide_youtube_route_for_network(true, true, true),
-            YoutubeRouteDecision::Warp
+            decide_youtube_route_for_network(true, true, true, true, true, false),
+            YoutubeRouteDecision::ByeDpi
         );
-        // WARP unhealthy + both direct YouTube probes passed -> LocalDpi
         assert_eq!(
-            decide_youtube_route_for_network(true, true, false),
+            decide_youtube_route_for_network(true, true, false, false, false, true),
+            YoutubeRouteDecision::ByeDpi
+        );
+        // ByeDPI fails, built-in DPI works -> LocalDpi
+        assert_eq!(
+            decide_youtube_route_for_network(false, true, true, true, true, false),
             YoutubeRouteDecision::LocalDpi
         );
-        // WARP unhealthy + direct probes failed/incomplete -> keep WARP
+        // Both ByeDPI and built-in DPI fail -> WARP when local_only=false
         assert_eq!(
-            decide_youtube_route_for_network(true, false, false),
+            decide_youtube_route_for_network(false, false, true, false, true, false),
             YoutubeRouteDecision::Warp
         );
         assert_eq!(
-            decide_youtube_route_for_network(false, false, false),
+            decide_youtube_route_for_network(false, false, false, false, false, false),
             YoutubeRouteDecision::Warp
         );
+        // local_only=true NEVER picks WARP even if all probes failed
+        assert_eq!(
+            decide_youtube_route_for_network(false, false, false, false, true, true),
+            YoutubeRouteDecision::LocalDpi
+        );
+    }
+
+    #[test]
+    fn test_should_eagerly_start_warp_saves_battery_on_byedpi_and_respects_local_only() {
+        // local_only -> never start WARP
+        assert!(!should_eagerly_start_warp(true, true, true, "warp"));
+        assert!(!should_eagerly_start_warp(true, true, false, "byedpi"));
+        // WARP disabled -> never start WARP
+        assert!(!should_eagerly_start_warp(false, false, false, "warp"));
+        // YouTube on byedpi and Discord WARP off -> keep WARP idle (launchable on fallback)
+        assert!(!should_eagerly_start_warp(false, true, false, "byedpi"));
+        // YouTube on byedpi but Discord WARP enabled -> start WARP for Discord
+        assert!(should_eagerly_start_warp(false, true, true, "byedpi"));
+        // YouTube on warp -> start WARP
+        assert!(should_eagerly_start_warp(false, true, false, "warp"));
     }
 
     #[test]
@@ -781,6 +1004,14 @@ mod tests {
                 .expect("read local_dpi")
                 .as_deref(),
             Some("local_dpi")
+        );
+        db.set_network_youtube_route(&rt_wifi, "balanced", "byedpi")
+            .expect("save byedpi");
+        assert_eq!(
+            db.get_network_youtube_route("wifi_rtk")
+                .expect("read byedpi")
+                .as_deref(),
+            Some("byedpi")
         );
         // Unrelated network remains unaffected
         assert_eq!(

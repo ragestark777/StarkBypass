@@ -56,6 +56,37 @@ class ShareDiagnosticsArgs {
 @TauriPlugin
 class StarkVpnPlugin(private val activity: Activity) : Plugin(activity) {
 
+    companion object {
+        private val ALLOWED_EXTERNAL_SCHEMES = setOf("https", "http", "tg")
+        private const val DEFAULT_DIAG_FILE_NAME = "starkbypass-diagnostics.txt"
+
+        internal fun isAllowedExternalUrl(rawUrl: String): Boolean {
+            val trimmed = rawUrl.trim()
+            if (trimmed.isEmpty() || trimmed.length > 2048) return false
+            if (trimmed.any { it.isISOControl() || it.isWhitespace() }) return false
+            val colonIdx = trimmed.indexOf(':')
+            if (colonIdx <= 0) return false
+            val scheme = trimmed.substring(0, colonIdx).lowercase(Locale.US)
+            if (scheme !in ALLOWED_EXTERNAL_SCHEMES) return false
+            val rest = trimmed.substring(colonIdx + 1)
+            return rest.startsWith("//") && rest.length > 2
+        }
+
+        internal fun sanitizeDiagnosticsFileName(rawName: String): String {
+            val cleaned = rawName
+                .trim()
+                .replace(Regex("[^A-Za-z0-9._-]"), "_")
+                .replace(Regex("\\.{2,}"), "_")
+                .replace(Regex("_+"), "_")
+                .trimStart('.', '_')
+                .take(96)
+            if (cleaned.isBlank() || cleaned == "." || cleaned == "..") {
+                return DEFAULT_DIAG_FILE_NAME
+            }
+            return cleaned
+        }
+    }
+
     @Command
     fun startVpn(invoke: Invoke) {
         val args = invoke.parseArgs(StartVpnArgs::class.java)
@@ -202,6 +233,10 @@ class StarkVpnPlugin(private val activity: Activity) : Plugin(activity) {
             invoke.reject("Пустая ссылка")
             return
         }
+        if (!isAllowedExternalUrl(url)) {
+            invoke.reject("Недопустимая схема ссылки (разрешены только https, http и tg)")
+            return
+        }
         try {
             val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -296,10 +331,8 @@ class StarkVpnPlugin(private val activity: Activity) : Plugin(activity) {
     fun shareDiagnostics(invoke: Invoke) {
         val args = invoke.parseArgs(ShareDiagnosticsArgs::class.java)
         val title = args.title.ifBlank { "Логи StarkBypass" }
-        val rawName = args.fileName.ifBlank { "starkbypass-diagnostics.txt" }
-        val safeName = rawName.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank {
-            "starkbypass-diagnostics.txt"
-        }
+        val rawName = args.fileName.ifBlank { DEFAULT_DIAG_FILE_NAME }
+        val safeName = sanitizeDiagnosticsFileName(rawName)
         val fullText = buildDeviceMetadataHeader(args) + "\n" + args.text
         try {
             var fileClipData: ClipData? = null

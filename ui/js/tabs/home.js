@@ -112,7 +112,7 @@ export function bindHomeEvents(container, onRefreshAll) {
     }
 
     if (action === 'toggle-warp') {
-      if (target.disabled) return;
+      if (target.disabled || appState.status.localOnly) return;
       target.disabled = true;
       const enabled = appState.status.warp?.enabled !== false;
       try {
@@ -205,15 +205,19 @@ export function renderHome(container) {
     txBytes: 0,
     dedupTxBytes: 0,
   };
-  const warpSub = !warp.enabled
-    ? 'Выкл (Direct)'
-    : warp.state === 'connected'
-      ? 'Активен'
-      : warp.state === 'connecting'
-        ? 'Подключение...'
-        : warp.state === 'fallback'
-          ? 'Локальный DPI'
-          : 'Готов';
+  const localOnly = Boolean(s.localOnly);
+  const warpEffectiveOn = !localOnly && warp.enabled !== false;
+  const warpSub = localOnly
+    ? 'Только локально (без WARP)'
+    : !warp.enabled
+      ? 'Выкл (Direct)'
+      : warp.state === 'connected'
+        ? 'Активен'
+        : warp.state === 'connecting'
+          ? 'Подключение...'
+          : warp.state === 'fallback'
+            ? 'Локальный DPI'
+            : 'Готов';
 
   container.innerHTML = `
     <section class="hero-section">
@@ -298,14 +302,14 @@ export function renderHome(container) {
 
       <div class="list-row">
         <div class="row-left">
-          <span class="icon-badge ${warp.enabled ? 'bg-red' : 'bg-gray'}">${icons.youtube}</span>
+          <span class="icon-badge ${warpEffectiveOn ? 'bg-red' : 'bg-gray'}">${icons.youtube}</span>
           <div class="row-text">
             <span class="row-title">Туннель YouTube</span>
             <span class="row-sub">${escapeHtml(warpSub)}</span>
           </div>
         </div>
         <div class="row-right">
-          <button class="ios-switch ${warp.enabled ? 'on' : ''}" data-action="toggle-warp" id="home-warp-toggle" type="button" aria-label="Туннель YouTube"></button>
+          <button class="ios-switch ${warpEffectiveOn ? 'on' : ''}" data-action="toggle-warp" id="home-warp-toggle" type="button" aria-label="Туннель YouTube" ${localOnly ? 'disabled' : ''}></button>
         </div>
       </div>
     </section>

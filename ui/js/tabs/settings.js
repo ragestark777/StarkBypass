@@ -44,6 +44,9 @@ const ROUTE_MODES = [
 
 let draftCustom = null;
 let draftHybrid = null;
+let draftByeDpiParams = null;
+let showByeDpiImportBox = false;
+let draftByeDpiImportText = '';
 
 function getHybridDraft() {
   if (draftHybrid) return draftHybrid;
@@ -191,6 +194,146 @@ export function bindSettingsEvents(container, { onNavigateSubpage, onCloseSubpag
       } catch (err) {
         target.disabled = false;
         showToast(`Ошибка направления: ${err}`);
+      }
+      return;
+    }
+
+    if (action === 'toggle-local-only') {
+      if (target.disabled) return;
+      target.disabled = true;
+      const next = !Boolean(appState.status.localOnly);
+      try {
+        appState.status = await invoke('set_local_only', { enabled: next });
+        showToast(next ? 'Режим «Только локально» включён' : 'Режим «Только локально» выключен');
+        renderSettings(container);
+      } catch (err) {
+        target.disabled = false;
+        showToast(`Ошибка переключения: ${err}`);
+      }
+      return;
+    }
+
+    if (action === 'save-byedpi-params') {
+      const value = (draftByeDpiParams ?? appState.byedpiConfig.params ?? '').trim();
+      try {
+        appState.status = await invoke('save_byedpi_params', { params: value });
+        const cfg = await invoke('get_byedpi_config');
+        appState.byedpiConfig = { loaded: true, ...cfg };
+        draftByeDpiParams = cfg.params;
+        showToast('Параметры ByeDPI сохранены и применены');
+        renderSettings(container);
+      } catch (err) {
+        showToast(`Ошибка параметров ByeDPI: ${err}`);
+      }
+      return;
+    }
+
+    if (action === 'reset-byedpi-params') {
+      try {
+        appState.status = await invoke('reset_byedpi_params');
+        const cfg = await invoke('get_byedpi_config');
+        appState.byedpiConfig = { loaded: true, ...cfg };
+        draftByeDpiParams = cfg.params;
+        showToast('Параметры ByeDPI сброшены по умолчанию');
+        renderSettings(container);
+      } catch (err) {
+        showToast(`Ошибка сброса ByeDPI: ${err}`);
+      }
+      return;
+    }
+
+    if (action === 'export-byedpi-params') {
+      try {
+        const json = await invoke('export_byedpi_params');
+        try {
+          await navigator.clipboard.writeText(json);
+        } catch {
+          // Ignore clipboard error when file download succeeds
+        }
+        try {
+          const blob = new Blob([json], { type: 'application/json;charset=utf-8' });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = 'starkbypass-byedpi-params.json';
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          setTimeout(() => URL.revokeObjectURL(url), 1000);
+        } catch {
+          // WebView fallback relies on clipboard above
+        }
+        showToast('Список параметров экспортирован (JSON скопирован)');
+      } catch (err) {
+        showToast(`Ошибка экспорта: ${err}`);
+      }
+      return;
+    }
+
+    if (action === 'toggle-byedpi-import') {
+      showByeDpiImportBox = !showByeDpiImportBox;
+      renderSettings(container);
+      return;
+    }
+
+    if (action === 'pick-byedpi-import-file') {
+      const fileInput = container.querySelector('#byedpi-import-file');
+      if (fileInput) fileInput.click();
+      return;
+    }
+
+    if (action === 'apply-byedpi-import') {
+      const text = (draftByeDpiImportText || '').trim();
+      if (!text) {
+        showToast('Вставьте JSON или список строк параметров');
+        return;
+      }
+      try {
+        const res = await invoke('import_byedpi_params', { content: text });
+        appState.status = res.status;
+        appState.byedpiConfig = {
+          ...appState.byedpiConfig,
+          loaded: true,
+          params: res.activeParams,
+          presets: res.presets || [],
+        };
+        draftByeDpiParams = res.activeParams;
+        draftByeDpiImportText = '';
+        showByeDpiImportBox = false;
+        showToast(`Импортировано профилей: ${res.importedCount}`);
+        renderSettings(container);
+      } catch (err) {
+        showToast(`Ошибка импорта: ${err}`);
+      }
+      return;
+    }
+
+    if (action === 'apply-byedpi-preset') {
+      const idx = Number(target.dataset.presetIdx);
+      const preset = appState.byedpiConfig.presets?.[idx];
+      if (!preset) return;
+      try {
+        appState.status = await invoke('save_byedpi_params', { params: preset.params });
+        appState.byedpiConfig.params = preset.params;
+        draftByeDpiParams = preset.params;
+        showToast(`Применён профиль: ${preset.name}`);
+        renderSettings(container);
+      } catch (err) {
+        showToast(`Ошибка профиля ByeDPI: ${err}`);
+      }
+      return;
+    }
+
+    if (action === 'delete-byedpi-preset') {
+      const idx = Number(target.dataset.presetIdx);
+      const preset = appState.byedpiConfig.presets?.[idx];
+      if (!preset) return;
+      try {
+        appState.byedpiConfig.presets = await invoke('delete_byedpi_preset', { params: preset.params });
+        showToast('Профиль удалён');
+        renderSettings(container);
+      } catch (err) {
+        showToast(`Ошибка удаления: ${err}`);
       }
       return;
     }
@@ -533,13 +676,48 @@ export function bindSettingsEvents(container, { onNavigateSubpage, onCloseSubpag
     if (el.id === 'custom-accent-picker') {
       setAccent(el.value);
       renderSettings(container);
+      return;
+    }
+
+    if (el.id === 'byedpi-import-file' && el.files && el.files[0]) {
+      const file = el.files[0];
+      if (file.size > 512 * 1024) {
+        showToast('Файл слишком большой (максимум 512 КБ)');
+        el.value = '';
+        return;
+      }
+      file.text().then(async (content) => {
+        try {
+          const res = await invoke('import_byedpi_params', { content });
+          appState.status = res.status;
+          appState.byedpiConfig = {
+            ...appState.byedpiConfig,
+            loaded: true,
+            params: res.activeParams,
+            presets: res.presets || [],
+          };
+          draftByeDpiParams = res.activeParams;
+          showByeDpiImportBox = false;
+          showToast(`Импортировано профилей: ${res.importedCount}`);
+          renderSettings(container);
+        } catch (err) {
+          showToast(`Ошибка импорта: ${err}`);
+        }
+      }).catch((err) => {
+        showToast(`Не удалось прочитать файл: ${err}`);
+      });
+      el.value = '';
     }
   });
 
   container.addEventListener('input', (e) => {
     const el = e.target;
     if (!el) return;
-    if (el.id === 'hybrid-host') {
+    if (el.id === 'byedpi-params-input') {
+      draftByeDpiParams = el.value;
+    } else if (el.id === 'byedpi-import-text') {
+      draftByeDpiImportText = el.value;
+    } else if (el.id === 'hybrid-host') {
       draftHybrid = { ...getHybridDraft(), host: el.value };
     } else if (el.id === 'hybrid-port') {
       const p = parseInt(el.value, 10);
@@ -577,6 +755,17 @@ export async function loadSettingsDataIfNeeded(container, force = false) {
       draftHybrid = { ...getHybridDraft() };
     }
   }
+  if (appState.settingsSubpage === 'byedpi-params' && (!appState.byedpiConfig.loaded || force)) {
+    try {
+      const cfg = await invoke('get_byedpi_config');
+      appState.byedpiConfig = { loaded: true, ...cfg };
+      if (draftByeDpiParams === null || force) {
+        draftByeDpiParams = cfg.params;
+      }
+    } catch (err) {
+      showToast(`Ошибка загрузки параметров ByeDPI: ${err}`);
+    }
+  }
   if (appState.settingsSubpage === 'diagnostics' && (!appState.diagText || force)) {
     await loadDiagnostics(container);
     return;
@@ -609,6 +798,8 @@ export function renderSettings(container) {
     renderDpiStrategies(container);
   } else if (sub === 'dpi-tuning') {
     renderDpiTuning(container);
+  } else if (sub === 'byedpi-params') {
+    renderByeDpiParams(container);
   } else if (sub === 'youtube-tunnel') {
     renderYoutubeTunnel(container);
   } else if (sub === 'routing-socks5' && HYBRID_UI_ENABLED) {
@@ -639,6 +830,15 @@ function computeTelemetry(s) {
       stateText: 'Остановлен',
       rxText: '0 Б',
       txText: '0 Б',
+      dedupText: '0 Б',
+    };
+  }
+  if (s.localOnly) {
+    return {
+      cls: 'direct',
+      stateText: 'Только локально',
+      rxText: formatTotal(s.rxTotal || 0),
+      txText: formatTotal(s.txTotal || 0),
       dedupText: '0 Б',
     };
   }
@@ -675,6 +875,7 @@ function computeTelemetry(s) {
 function getWorkersStatusText(s) {
   const activeVpn = s.state === 'connected' || s.state === 'connecting';
   const warp = s.warp || {};
+  if (s.localOnly) return 'Выкл (Только локально)';
   if (warp.enabled === false) return 'Direct';
   if (!activeVpn) return 'Остановлен';
   const h2Active = Number(warp.h2Active || 0);
@@ -715,15 +916,23 @@ function renderHub(container) {
   const profileLabel = activeProfile === 'cell' ? 'CELL' : 'WI-FI';
   const h2Active = Number(warp.h2Active || 0);
   const h2Total = Number(warp.h2Total || 0);
-  const warpHubStatus = !warp.enabled
-    ? 'Direct'
-    : warp.state === 'connected'
-      ? `${profileLabel} · H2 ${h2Active}/${h2Total || h2Active}`
-      : warp.state === 'connecting'
-        ? 'Подключение...'
-        : warp.state === 'fallback'
-          ? 'Локальный DPI'
-          : profileLabel;
+  const warpHubStatus = s.localOnly
+    ? 'Только локально'
+    : !warp.enabled
+      ? 'Direct'
+      : warp.state === 'connected'
+        ? `${profileLabel} · H2 ${h2Active}/${h2Total || h2Active}`
+        : warp.state === 'connecting'
+          ? 'Подключение...'
+          : warp.state === 'fallback'
+            ? 'Локальный DPI'
+            : profileLabel;
+  const byedpi = s.byedpi || {};
+  const byedpiHubStatus = byedpi.running
+    ? 'Активен'
+    : byedpi.state === 'failed'
+      ? 'Ошибка'
+      : 'Готов';
   const themeStatus = getThemeLabel();
   const dohStatus = getDohShortLabel(s.dohUrl);
 
@@ -756,9 +965,22 @@ function renderHub(container) {
         </div>
       </button>
 
+      <button class="row-btn list-row" type="button" data-action="open-subpage" data-subpage="byedpi-params" id="menu-byedpi-params">
+        <div class="row-left">
+          <span class="icon-badge bg-green">${icons.bolt}</span>
+          <div class="row-text">
+            <span class="row-title">Параметры ByeDPI</span>
+          </div>
+        </div>
+        <div class="row-right">
+          <span class="row-status-val">${escapeHtml(byedpiHubStatus)}</span>
+          <span class="chevron">${icons.chevronRight}</span>
+        </div>
+      </button>
+
       <button class="row-btn list-row" type="button" data-action="open-subpage" data-subpage="youtube-tunnel" id="menu-youtube-tunnel">
         <div class="row-left">
-          <span class="icon-badge ${warp.enabled ? 'bg-red' : 'bg-gray'}">${icons.youtube}</span>
+          <span class="icon-badge ${!s.localOnly && warp.enabled ? 'bg-red' : 'bg-gray'}">${icons.youtube}</span>
           <div class="row-text">
             <span class="row-title">Туннель YouTube</span>
           </div>
@@ -991,6 +1213,138 @@ function renderDpiTuning(container) {
   `;
 }
 
+function renderByeDpiParams(container) {
+  const byedpi = appState.status.byedpi || {};
+  const cfg = appState.byedpiConfig || { params: '', defaultParams: '', presets: [] };
+  const currentText = draftByeDpiParams !== null ? draftByeDpiParams : (cfg.params || '');
+  const presets = Array.isArray(cfg.presets) ? cfg.presets : [];
+  const stateLabel = byedpi.running
+    ? 'Активен'
+    : byedpi.state === 'starting'
+      ? 'Запуск...'
+      : byedpi.state === 'backoff'
+        ? 'Перезапуск...'
+        : byedpi.state === 'failed'
+          ? 'Ошибка'
+          : 'Остановлен';
+
+  container.innerHTML = `
+    ${renderSubHeader('Параметры ByeDPI')}
+    <div class="subpage-body">
+      <p class="section-label">ДВИЖОК BYEDPI (CIADPI)</p>
+      <section class="group-card">
+        <div class="list-row">
+          <span class="row-title">Статус</span>
+          <span class="row-status-val">${escapeHtml(stateLabel)} · ${escapeHtml(byedpi.version || 'v0.17.3')}</span>
+        </div>
+        ${
+          byedpi.lastError
+            ? `<div class="list-row">
+                <div class="row-text">
+                  <span class="row-title">Последняя ошибка</span>
+                  <span class="row-sub status-msg fail">${escapeHtml(byedpi.lastError)}</span>
+                </div>
+              </div>`
+            : ''
+        }
+        <div class="field-row">
+          <span class="row-title">Параметры ByeDPI</span>
+          <span class="row-sub">Флаги командной строки ciadpi (адрес и порт задаются автоматически)</span>
+          <textarea
+            class="full-textarea"
+            id="byedpi-params-input"
+            rows="6"
+            autocomplete="off"
+            autocapitalize="off"
+            spellcheck="false"
+          >${escapeHtml(currentText)}</textarea>
+        </div>
+      </section>
+
+      <div class="action-row-2">
+        <button class="secondary-btn" type="button" data-action="reset-byedpi-params" id="byedpi-reset-btn">
+          ${icons.refresh}
+          <span>Сбросить</span>
+        </button>
+        <button class="primary-btn solid" type="button" data-action="save-byedpi-params" id="byedpi-save-btn">
+          ${icons.check}
+          <span>Сохранить</span>
+        </button>
+      </div>
+
+      <p class="section-label">СПИСОК ПАРАМЕТРОВ</p>
+      <div class="action-row-2">
+        <button class="secondary-btn" type="button" data-action="export-byedpi-params" id="byedpi-export-btn">
+          ${icons.copy}
+          <span>Экспорт</span>
+        </button>
+        <button class="secondary-btn" type="button" data-action="toggle-byedpi-import" id="byedpi-import-toggle-btn">
+          ${icons.layers}
+          <span>Импорт</span>
+        </button>
+      </div>
+      <input type="file" id="byedpi-import-file" accept=".json,.txt,application/json,text/plain" style="display:none" />
+
+      ${
+        showByeDpiImportBox
+          ? `
+            <section class="group-card">
+              <div class="field-row">
+                <span class="row-title">Импорт списка параметров</span>
+                <span class="row-sub">Вставьте JSON или по одной строке параметров на строчку, либо выберите файл</span>
+                <textarea
+                  class="full-textarea"
+                  id="byedpi-import-text"
+                  rows="4"
+                  placeholder="-o1 -s1+s ..."
+                  autocomplete="off"
+                  autocapitalize="off"
+                  spellcheck="false"
+                >${escapeHtml(draftByeDpiImportText)}</textarea>
+              </div>
+              <div class="list-row">
+                <div class="action-row-2">
+                  <button class="secondary-btn" type="button" data-action="pick-byedpi-import-file">
+                    <span>Из файла</span>
+                  </button>
+                  <button class="primary-btn solid" type="button" data-action="apply-byedpi-import" id="byedpi-import-apply-btn">
+                    ${icons.check}
+                    <span>Применить</span>
+                  </button>
+                </div>
+              </div>
+            </section>
+          `
+          : ''
+      }
+
+      ${
+        presets.length > 0
+          ? `
+            <section class="group-card">
+              ${presets
+                .map(
+                  (p, idx) => `
+                  <div class="list-row">
+                    <button class="row-left" style="background:none;border:0;padding:0;text-align:left;cursor:pointer;flex:1;min-width:0;" type="button" data-action="apply-byedpi-preset" data-preset-idx="${idx}">
+                      <div class="row-text" style="min-width:0;">
+                        <span class="row-title">${escapeHtml(p.name)}</span>
+                        <span class="preset-params-preview">${escapeHtml(p.params)}</span>
+                      </div>
+                    </button>
+                    <button class="secondary-btn" style="width:auto;min-height:32px;padding:4px 10px;" type="button" data-action="delete-byedpi-preset" data-preset-idx="${idx}" aria-label="Удалить">✕</button>
+                  </div>
+                `
+                )
+                .join('')}
+            </section>
+          `
+          : ''
+      }
+    </div>
+  `;
+}
+
 function renderYoutubeTunnel(container) {
   const s = appState.status;
   const warp = s.warp || {
@@ -1010,7 +1364,8 @@ function renderYoutubeTunnel(container) {
   const activeProfile = warp.activeProfile || (s.networkType === 'cellular' ? 'cell' : 'wifi');
   const isCell = activeProfile === 'cell';
   const quicDrop = s.quicDrop !== false;
-  const isTunnel = warp.enabled !== false;
+  const localOnly = Boolean(s.localOnly);
+  const isTunnel = !localOnly && warp.enabled !== false;
   const isDiscordTunnel = Boolean(warp.discordEnabled);
   const tel = computeTelemetry(s);
   const workersText = getWorkersStatusText(s);
@@ -1047,6 +1402,20 @@ function renderYoutubeTunnel(container) {
       <section class="group-card">
         <div class="list-row">
           <div class="row-left">
+            <span class="icon-badge sm ${localOnly ? 'bg-green' : 'bg-gray'}">${icons.shield}</span>
+            <div class="row-text">
+              <span class="row-title">Только локально (без WARP)</span>
+              <span class="row-sub">ByeDPI и встроенный DPI без запуска WARP</span>
+            </div>
+          </div>
+          <button class="ios-switch ${localOnly ? 'on' : ''}" data-action="toggle-local-only" id="local-only-toggle" type="button" aria-label="Только локально (без WARP)"></button>
+        </div>
+        <div class="local-only-warning">
+          На сетях, где провайдер блокирует YouTube по IP или душит скорость, без WARP видео может не работать.
+        </div>
+
+        <div class="list-row">
+          <div class="row-left">
             <span class="icon-badge sm ${isTunnel ? 'bg-red' : 'bg-gray'}">${icons.youtube}</span>
             <div class="row-text">
               <span class="row-title">Направление</span>
@@ -1054,8 +1423,8 @@ function renderYoutubeTunnel(container) {
             </div>
           </div>
           <div class="mini-seg" role="group" aria-label="Направление">
-            <button class="mini-seg-btn ${isTunnel ? 'active' : ''}" type="button" data-action="set-route-mode-warp" data-route="tunnel" id="yt-route-tunnel-btn">Туннель</button>
-            <button class="mini-seg-btn ${!isTunnel ? 'active' : ''}" type="button" data-action="set-route-mode-warp" data-route="direct" id="yt-route-direct-btn">Direct</button>
+            <button class="mini-seg-btn ${isTunnel ? 'active' : ''}" type="button" data-action="set-route-mode-warp" data-route="tunnel" id="yt-route-tunnel-btn" ${localOnly ? 'disabled' : ''}>Туннель</button>
+            <button class="mini-seg-btn ${!isTunnel ? 'active' : ''}" type="button" data-action="set-route-mode-warp" data-route="direct" id="yt-route-direct-btn" ${localOnly ? 'disabled' : ''}>Direct</button>
           </div>
         </div>
 
@@ -1068,8 +1437,8 @@ function renderYoutubeTunnel(container) {
             </div>
           </div>
           <div class="mini-seg" role="group" aria-label="Discord через MASQUE H2">
-            <button class="mini-seg-btn ${isDiscordTunnel ? 'active' : ''}" type="button" data-action="set-warp-discord" data-discord="on" id="yt-discord-on-btn">Вкл</button>
-            <button class="mini-seg-btn ${!isDiscordTunnel ? 'active' : ''}" type="button" data-action="set-warp-discord" data-discord="off" id="yt-discord-off-btn">Выкл</button>
+            <button class="mini-seg-btn ${isDiscordTunnel && !localOnly ? 'active' : ''}" type="button" data-action="set-warp-discord" data-discord="on" id="yt-discord-on-btn" ${localOnly ? 'disabled' : ''}>Вкл</button>
+            <button class="mini-seg-btn ${!isDiscordTunnel || localOnly ? 'active' : ''}" type="button" data-action="set-warp-discord" data-discord="off" id="yt-discord-off-btn" ${localOnly ? 'disabled' : ''}>Выкл</button>
           </div>
         </div>
 

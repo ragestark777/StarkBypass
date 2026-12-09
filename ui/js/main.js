@@ -63,7 +63,12 @@ function openSettingsSubpage(subpage, pushHistory = true) {
   updateChrome();
   if (subpage === 'diagnostics') {
     loadDiagnostics(pageSettings);
-  } else if (subpage === 'dpi-strategies' || subpage === 'dpi-tuning' || subpage === 'routing-socks5') {
+  } else if (
+    subpage === 'dpi-strategies' ||
+    subpage === 'dpi-tuning' ||
+    subpage === 'byedpi-params' ||
+    subpage === 'routing-socks5'
+  ) {
     loadSettingsDataIfNeeded(pageSettings);
   } else {
     renderSettings(pageSettings);
@@ -180,6 +185,7 @@ async function bootstrap() {
     const prevState = appState.status.state;
     const prevStrat = appState.status.strategyId;
     const prevQuic = Boolean(appState.status.quicDrop);
+    const prevLocalOnly = Boolean(appState.status.localOnly);
     const prevHybrid = JSON.stringify(appState.status.hybridConfig || {});
     const prevTgRunning = Boolean(appState.status.tgProxy?.running);
     const prevTgPort = appState.status.tgProxy?.port;
@@ -198,6 +204,7 @@ async function bootstrap() {
       if (
         prevState !== appState.status.state ||
         prevStrat !== appState.status.strategyId ||
+        prevLocalOnly !== Boolean(appState.status.localOnly) ||
         prevHybrid !== nextHybrid ||
         prevTgRunning !== nextTgRunning ||
         prevTgPort !== nextTgPort ||
@@ -215,6 +222,7 @@ async function bootstrap() {
         if (
           prevState !== appState.status.state ||
           prevQuic !== Boolean(appState.status.quicDrop) ||
+          prevLocalOnly !== Boolean(appState.status.localOnly) ||
           prevWarpSig !== nextWarpSig
         ) {
           renderSettings(pageSettings);

@@ -2,7 +2,9 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const MAX_SERVICE_PROBES_ROWS: i64 = 200;
 
 use crate::state::{DpiStrategy, NetworkContext};
 
@@ -48,6 +50,7 @@ impl Database {
             let _ = std::fs::create_dir_all(parent);
         }
         let conn = Connection::open(path)?;
+        conn.busy_timeout(Duration::from_millis(5000))?;
         let db = Self {
             conn: Mutex::new(conn),
         };
@@ -58,6 +61,7 @@ impl Database {
 
     pub fn open_in_memory() -> Result<Self, rusqlite::Error> {
         let conn = Connection::open_in_memory()?;
+        conn.busy_timeout(Duration::from_millis(5000))?;
         let db = Self {
             conn: Mutex::new(conn),
         };
@@ -67,7 +71,7 @@ impl Database {
     }
 
     fn init_schema(&self) -> Result<(), rusqlite::Error> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute_batch(
             r#"
             PRAGMA journal_mode = WAL;
@@ -99,10 +103,11 @@ impl Database {
             );
 
             CREATE TABLE IF NOT EXISTS app_rules (
-                package_name TEXT PRIMARY KEY,
+                package_name TEXT NOT NULL,
                 app_label TEXT NOT NULL,
                 rule_type TEXT NOT NULL,
-                updated_at INTEGER NOT NULL
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (package_name, rule_type)
             );
 
             CREATE TABLE IF NOT EXISTS settings (
@@ -141,14 +146,19 @@ impl Database {
             );
             "#,
         )?;
-        let _ = conn.execute(
-            "ALTER TABLE strategies ADD COLUMN frag_delay_ms INTEGER NOT NULL DEFAULT 3",
-            [],
-        );
-        let _ = conn.execute(
-            "ALTER TABLE network_profiles ADD COLUMN youtube_route TEXT NOT NULL DEFAULT 'warp'",
-            [],
-        );
+        if !table_has_column(&conn, "strategies", "frag_delay_ms")? {
+            conn.execute(
+                "ALTER TABLE strategies ADD COLUMN frag_delay_ms INTEGER NOT NULL DEFAULT 3",
+                [],
+            )?;
+        }
+        if !table_has_column(&conn, "network_profiles", "youtube_route")? {
+            conn.execute(
+                "ALTER TABLE network_profiles ADD COLUMN youtube_route TEXT NOT NULL DEFAULT 'warp'",
+                [],
+            )?;
+        }
+        migrate_app_rules_composite_pk(&mut conn)?;
         Ok(())
     }
 
@@ -354,6 +364,19 @@ impl Database {
         Ok(())
     }
 
+    pub fn set_settings_batch(&self, pairs: &[(&str, &str)]) -> Result<(), rusqlite::Error> {
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        for (key, value) in pairs {
+            tx.execute(
+                "INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![key, value],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn list_strategies(&self) -> Result<Vec<DpiStrategy>, rusqlite::Error> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = conn.prepare(
@@ -495,10 +518,10 @@ impl Database {
         strategy_id: &str,
         youtube_route: &str,
     ) -> Result<(), rusqlite::Error> {
-        let norm = if youtube_route == "local_dpi" {
-            "local_dpi"
-        } else {
-            "warp"
+        let norm = match youtube_route {
+            "byedpi" => "byedpi",
+            "local_dpi" => "local_dpi",
+            _ => "warp",
         };
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute(
@@ -572,9 +595,8 @@ impl Database {
                 r#"
                 INSERT INTO app_rules (package_name, app_label, rule_type, updated_at)
                 VALUES (?1, ?2, ?3, ?4)
-                ON CONFLICT(package_name) DO UPDATE SET
+                ON CONFLICT(package_name, rule_type) DO UPDATE SET
                     app_label = excluded.app_label,
-                    rule_type = excluded.rule_type,
                     updated_at = excluded.updated_at
                 "#,
                 params![package_name, app_label, rule_type, now_secs() as i64],
@@ -601,7 +623,13 @@ impl Database {
         let now = now_secs() as i64;
         for (pkg, label) in rules {
             tx.execute(
-                "INSERT INTO app_rules (package_name, app_label, rule_type, updated_at) VALUES (?1, ?2, ?3, ?4)",
+                r#"
+                INSERT INTO app_rules (package_name, app_label, rule_type, updated_at)
+                VALUES (?1, ?2, ?3, ?4)
+                ON CONFLICT(package_name, rule_type) DO UPDATE SET
+                    app_label = excluded.app_label,
+                    updated_at = excluded.updated_at
+                "#,
                 params![pkg, label, rule_type, now],
             )?;
         }
@@ -626,6 +654,10 @@ impl Database {
                 probe.checked_at as i64,
             ],
         )?;
+        let _ = conn.execute(
+            "DELETE FROM service_probes WHERE id NOT IN (SELECT id FROM service_probes ORDER BY id DESC LIMIT ?1)",
+            params![MAX_SERVICE_PROBES_ROWS],
+        );
         Ok(())
     }
 
@@ -719,9 +751,155 @@ fn row_to_strategy(r: &rusqlite::Row) -> Result<DpiStrategy, rusqlite::Error> {
     })
 }
 
+fn table_has_column(conn: &Connection, table: &str, col: &str) -> Result<bool, rusqlite::Error> {
+    let pragma = match table {
+        "strategies" => "PRAGMA table_info(strategies)",
+        "network_profiles" => "PRAGMA table_info(network_profiles)",
+        "app_rules" => "PRAGMA table_info(app_rules)",
+        _ => return Ok(false),
+    };
+    let mut stmt = conn.prepare(pragma)?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+    for name in rows {
+        if name?.eq_ignore_ascii_case(col) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn migrate_app_rules_composite_pk(conn: &mut Connection) -> Result<(), rusqlite::Error> {
+    let mut rule_type_is_pk = false;
+    {
+        let mut stmt = conn.prepare("PRAGMA table_info(app_rules)")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(1)?, r.get::<_, i32>(5)?)))?;
+        for row in rows {
+            let (name, pk) = row?;
+            if name.eq_ignore_ascii_case("rule_type") && pk > 0 {
+                rule_type_is_pk = true;
+            }
+        }
+    }
+    if rule_type_is_pk {
+        return Ok(());
+    }
+
+    let tx = conn.transaction()?;
+    tx.execute_batch(
+        r#"
+        DROP TABLE IF EXISTS app_rules_v2;
+        CREATE TABLE app_rules_v2 (
+            package_name TEXT NOT NULL,
+            app_label TEXT NOT NULL,
+            rule_type TEXT NOT NULL,
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (package_name, rule_type)
+        );
+        INSERT OR IGNORE INTO app_rules_v2 (package_name, app_label, rule_type, updated_at)
+            SELECT package_name, app_label, rule_type, updated_at FROM app_rules;
+        DROP TABLE app_rules;
+        ALTER TABLE app_rules_v2 RENAME TO app_rules;
+        "#,
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
 fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_app_rules_composite_pk_allows_same_package_in_allow_and_disallow() {
+        let db = Database::open_in_memory().expect("open_in_memory");
+        db.upsert_app_rule("com.google.android.youtube", "YouTube", "disallow", true)
+            .expect("insert disallow rule");
+        db.replace_app_rules(
+            "allow",
+            &[
+                ("com.google.android.youtube".to_string(), "YouTube".to_string()),
+                ("com.discord".to_string(), "Discord".to_string()),
+            ],
+        )
+        .expect("replace allow rules must not collide with disallow rules");
+
+        let allow = db.list_app_rules(Some("allow")).expect("list allow");
+        let disallow = db.list_app_rules(Some("disallow")).expect("list disallow");
+        assert_eq!(allow.len(), 2);
+        assert_eq!(disallow.len(), 1);
+        assert_eq!(disallow[0].package_name, "com.google.android.youtube");
+    }
+
+    #[test]
+    fn test_legacy_app_rules_table_migrates_to_composite_pk() {
+        let tmp_dir = std::env::temp_dir().join("starkbypass_db_app_rules_mig_test");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).expect("mkdir");
+        let db_path = tmp_dir.join("legacy.db");
+
+        {
+            let conn = Connection::open(&db_path).expect("create legacy db");
+            conn.execute_batch(
+                r#"
+                CREATE TABLE app_rules (
+                    package_name TEXT PRIMARY KEY,
+                    app_label TEXT NOT NULL,
+                    rule_type TEXT NOT NULL,
+                    updated_at INTEGER NOT NULL
+                );
+                INSERT INTO app_rules (package_name, app_label, rule_type, updated_at)
+                VALUES ('com.google.android.youtube', 'YouTube', 'disallow', 1000);
+                "#,
+            )
+            .expect("seed legacy app_rules");
+        }
+
+        let db = Database::open(&db_path).expect("open & migrate");
+        db.replace_app_rules(
+            "allow",
+            &[("com.google.android.youtube".to_string(), "YouTube".to_string())],
+        )
+        .expect("replace allow after migration must succeed");
+
+        assert_eq!(db.list_app_rules(Some("allow")).unwrap().len(), 1);
+        assert_eq!(db.list_app_rules(Some("disallow")).unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_set_settings_batch_is_atomic_and_service_probes_are_capped() {
+        let db = Database::open_in_memory().expect("open");
+        db.set_settings_batch(&[("k1", "v1"), ("k2", "v2")])
+            .expect("batch write");
+        assert_eq!(db.get_setting("k1").unwrap().as_deref(), Some("v1"));
+        assert_eq!(db.get_setting("k2").unwrap().as_deref(), Some("v2"));
+
+        for i in 0..220u64 {
+            db.record_service_probe(
+                "wifi_test",
+                &ServiceProbeRecord {
+                    service_name: "YouTube".into(),
+                    latency_ms: i,
+                    ok: true,
+                    strategy_id: "auto_balanced".into(),
+                    checked_at: i,
+                },
+            )
+            .expect("record probe");
+        }
+        let count: i64 = db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM service_probes", [], |r| r.get(0))
+            .expect("count probes");
+        assert_eq!(count, MAX_SERVICE_PROBES_ROWS);
+    }
 }

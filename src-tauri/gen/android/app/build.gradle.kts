@@ -1,5 +1,103 @@
+import java.io.File
 import java.util.Properties
+import javax.inject.Inject
+import org.gradle.api.DefaultTask
+import org.gradle.api.GradleException
+import org.gradle.api.file.DirectoryProperty
+import org.gradle.api.file.RegularFileProperty
+import org.gradle.api.provider.Property
+import org.gradle.api.tasks.Input
+import org.gradle.api.tasks.InputDirectory
+import org.gradle.api.tasks.OutputFile
+import org.gradle.api.tasks.PathSensitive
+import org.gradle.api.tasks.PathSensitivity
+import org.gradle.api.tasks.TaskAction
+import org.gradle.process.ExecOperations
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+
+abstract class BuildCiadpiTask : DefaultTask() {
+    @get:Inject
+    abstract val execOperations: ExecOperations
+
+    @get:InputDirectory
+    @get:PathSensitive(PathSensitivity.RELATIVE)
+    abstract val sourceDir: DirectoryProperty
+
+    @get:Input
+    abstract val ndkDirPath: Property<String>
+
+    @get:Input
+    abstract val apiLevel: Property<Int>
+
+    @get:Input
+    abstract val targetTriple: Property<String>
+
+    @get:OutputFile
+    abstract val outputBinary: RegularFileProperty
+
+    @TaskAction
+    fun build() {
+        val srcDir = sourceDir.get().asFile
+        val mainC = File(srcDir, "main.c")
+        if (!mainC.isFile) {
+            throw GradleException(
+                "byedpi sources not found at ${srcDir.absolutePath}. Run: git submodule update --init --recursive"
+            )
+        }
+
+        val ndkDir = File(ndkDirPath.get())
+        val prebuiltDir = File(ndkDir, "toolchains/llvm/prebuilt")
+        val hostDirs = prebuiltDir.listFiles { f -> f.isDirectory }?.sortedBy { it.name }.orEmpty()
+        val isWindows = System.getProperty("os.name").startsWith("Windows", ignoreCase = true)
+        val clangName = if (isWindows) "clang.exe" else "clang"
+        val clangExe = hostDirs
+            .map { File(it, "bin/$clangName") }
+            .firstOrNull { it.isFile }
+            ?: throw GradleException(
+                "Android NDK clang not found under ${prebuiltDir.absolutePath}. Check ANDROID_NDK_HOME."
+            )
+
+        // Exact upstream source list from hufrea/byedpi Makefile (excluding win_service.c)
+        val sources = listOf(
+            "packets.c",
+            "main.c",
+            "conev.c",
+            "proxy.c",
+            "desync.c",
+            "mpool.c",
+            "extend.c",
+        ).map { File(srcDir, it).absolutePath }
+
+        val outFile = outputBinary.get().asFile
+        outFile.parentFile.mkdirs()
+
+        // PIE executable disguised as libciadpi.so for Android 10+ nativeLibraryDir execution.
+        // 16KB page-size alignment flag taken from ByeByeDPI (app/src/main/cpp/CMakeLists.txt) for Android 15+.
+        val args = listOf(
+            "--target=${targetTriple.get()}${apiLevel.get()}",
+            "-D_DEFAULT_SOURCE",
+            "-I${srcDir.absolutePath}",
+            "-std=c99",
+            "-O2",
+            "-Wall",
+            "-Wno-unused",
+            "-Wextra",
+            "-Wno-unused-parameter",
+            "-pedantic",
+            "-fPIE",
+            "-pie",
+            "-Wl,-z,max-page-size=16384",
+            "-Wl,--build-id=sha1",
+            "-o",
+            outFile.absolutePath,
+        ) + sources
+
+        execOperations.exec {
+            executable(clangExe.absolutePath)
+            args(args)
+        }.assertNormalExitValue()
+    }
+}
 
 plugins {
     id("com.android.application")
@@ -22,8 +120,8 @@ android {
         applicationId = "com.starkbypass.app"
         minSdk = 24
         targetSdk = 37
-        versionCode = tauriProperties.getProperty("tauri.android.versionCode", "1").toInt()
-        versionName = tauriProperties.getProperty("tauri.android.versionName", "1.0")
+        versionCode = tauriProperties.getProperty("tauri.android.versionCode", "1003").toInt()
+        versionName = tauriProperties.getProperty("tauri.android.versionName", "0.1.3")
     }
     signingConfigs {
         create("release") {
@@ -65,12 +163,55 @@ android {
             )
         }
     }
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
+        }
+    }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_1_8
         targetCompatibility = JavaVersion.VERSION_1_8
     }
     buildFeatures {
         buildConfig = true
+    }
+}
+
+val ciadpiSourceDir = layout.projectDirectory.dir("../../../../third_party/byedpi")
+val ciadpiNdkDirProvider = providers.environmentVariable("ANDROID_NDK_HOME")
+    .orElse(providers.environmentVariable("NDK_HOME"))
+    .orElse(provider { android.ndkDirectory.absolutePath })
+
+val ciadpiAbiTargets = mapOf(
+    "Arm64" to ("arm64-v8a" to "aarch64-linux-android"),
+    "Arm" to ("armeabi-v7a" to "armv7a-linux-androideabi"),
+)
+
+val ciadpiBuildTasks = ciadpiAbiTargets.mapValues { (archCap, abiAndTriple) ->
+    val (abi, triple) = abiAndTriple
+    tasks.register<BuildCiadpiTask>("buildCiadpi$archCap") {
+        group = "build"
+        description = "Compile hufrea/byedpi (ciadpi) PIE binary for $abi into jniLibs"
+        sourceDir.set(ciadpiSourceDir)
+        ndkDirPath.set(ciadpiNdkDirProvider)
+        apiLevel.set(24)
+        targetTriple.set(triple)
+        outputBinary.set(layout.projectDirectory.file("src/main/jniLibs/$abi/libciadpi.so"))
+    }
+}
+
+val buildCiadpi = tasks.register("buildCiadpi") {
+    group = "build"
+    description = "Compile hufrea/byedpi (ciadpi) PIE binaries for arm64-v8a and armeabi-v7a"
+    dependsOn(ciadpiBuildTasks.values)
+}
+
+afterEvaluate {
+    for (profile in listOf("Debug", "Release")) {
+        tasks.findByName("mergeUniversal${profile}JniLibFolders")?.dependsOn(buildCiadpi)
+        ciadpiBuildTasks.forEach { (archCap, taskProvider) ->
+            tasks.findByName("merge${archCap}${profile}JniLibFolders")?.dependsOn(taskProvider)
+        }
     }
 }
 
